@@ -662,6 +662,39 @@ Session 18 manual end-to-end pass.
 
 ## Fixed (manual testing pass)
 
+### F38. O19 — Snapshot replication (O11) fully broken: transfer treats the single-file archive as a directory
+
+**Observed (live, Session 22).** Every cross-node snapshot push failed:
+`transfer pull: receive file 1/1: create .: open .../snapshots/<id>/docker.io/library/nginx:alpine: is a directory`
+→ `shortfall — fewer than K copies achieved, total_copies: 1`. Replication
+achieved zero remote copies on all nodes; O11 HA fast-restart could never work.
+
+**Root cause.** Since O7/F31 the checkpoint is exported as a SINGLE archive FILE
+at `SnapshotPath = .../snapshots/<capsuleID>/<tag>`. Same-node capture/restore
+use that file form correctly, but the cross-node transfer still assumed a
+DIRECTORY of files:
+- Sender `collectFiles` did `filepath.Walk(snapPath)` on the file →
+  `filepath.Rel(file, file)` = `"."` → it sent one file literally named `.`.
+- Receiver `PullSnapshot` called `store.EnsureDir` which `MkdirAll`'d the archive
+  path AS a directory, then `os.Create(filepath.Join(dir, "."))` = the directory
+  itself → `open ...: is a directory`.
+
+**Fix (Session 22).** Transfer file names are now taken relative to the leaf's
+PARENT dir on BOTH sides (`snapshot/transfer.go`): sender `sendRoot =
+filepath.Dir(snapPath)` (so the archive travels under its real base name, and a
+directory-tree snapshot under its leaf name); `collectFiles`/`sendFile` take that
+root; receiver writes into `filepath.Dir(SnapshotPath)` (no more EnsureDir on the
+leaf) and records `Record.Path = SnapshotPath`. Regression guard:
+`snapshot/transfer_test.go` `TestTransfer_SingleFileArchive_RoundTrip` reproduces
+the exact slash-bearing-tag single-file case end to end (asserts the name is not
+`.` and the leaf lands as a file with matching bytes + checksum).
+
+**Status: Fixed (Session 22), unit-tested + build/vet green; live re-test of
+cross-node replication (RETEST Step 6) pending.** Two non-bugs seen alongside in
+the same logs: a daemon started WITHOUT sudo checkpoints rootless → `runc
+checkpoint exit status 1` (expected; needs the rootful socket), and stale
+prior-run peer identities appear as ghosts that self-heal (quarantine → removed).
+
 ### F37. O16 — Gossip dropped the entire runtime config except env vars (ports never reached non-origin nodes)
 
 **Observed (live, Session 22).** For a 3-replica capsule with an auto-assigned
