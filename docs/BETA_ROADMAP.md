@@ -1,0 +1,134 @@
+# Falak — Public Beta Roadmap
+
+Actionable plan to take `falak-v1` to a **public beta**. Companion to
+[`BETA_READINESS.md`](./BETA_READINESS.md) (the honest assessment) — this doc turns
+that assessment into architecture + tasks + progress tracking.
+
+**Status legend:** ⬜ not started · 🔄 in progress · ✅ done · ⏸ deferred (post-beta)
+Each task links its design plan (`.claude/plans/*.md`, local-only) or bug id
+(`docs/BUGS.md`) where one exists.
+
+## Milestone summary
+
+| # | Milestone | Theme | Status | Gate to beta |
+|---|---|---|---|---|
+| M0 | In-flight correctness | finish this session's fixes | 🔄 | yes |
+| M1 | Correctness & HA safety | partitions, placement fairness | ⬜ | **yes (blocker)** |
+| M2 | Security baseline | TLS + token auth | ⬜ | **yes (blocker)** |
+| M3 | Operability & CLI | command tree + packaging | 🔄 | yes |
+| M4 | Observability | metrics + health endpoints | ⬜ | yes |
+| M5 | Storage | persistent volumes | ⬜ | strongly wanted |
+| M6 | Testing & release hygiene | green + soak | ⬜ | yes |
+| M7 | Docs | user-facing docs | ⬜ | yes |
+| P | Post-beta | ingress, autoscale, dashboard | ⏸ | no |
+
+Carried over from `.claude/PROGRESS.md` "Next Steps" (pre-beta backlog): **storage
+module** → M5, **bearer tokens + scopes** → M2, **API hardening (rate-limit, audit,
+OpenAPI)** → M2/M4, **web dashboard** → Post-beta, **auth-hardening tests** → M6,
+**macOS/Windows VM manager** → Post-beta.
+
+---
+
+## M0 — In-flight correctness (finish what's open)
+_Goal: no known incorrectness in the single-cluster happy path + this session's fixes verified._
+
+- ✅ O15 — host-port re-published across snapshot restore. (commit 4f1913d)
+- ✅ O16 — full runtime config (ports, health, etc.) survives gossip. (4f1913d; live-verified)
+- ✅ O19 — snapshot replication transfers the single-file archive. (ebc392c)
+- 🔄 O17 — capsule FSM as a disciplined rollup for multi-replica. [`multireplica-fsm-rollup.md`]
+- ⬜ Live re-verify O19 (RETEST Step 6): archive present on ≥2 nodes; `transfer: received snapshot`, no shortfall.
+- ⬜ Live re-verify O14/O14c (RETEST Step 5) + O5b (Step 7) on the current binary.
+
+## M1 — Correctness & HA safety  ← **beta blocker**
+_Goal: safe under partitions and honest placement. Architecture: per-replica binding is
+the source of truth (`ReplicaState`); make it authoritative and fair._
+
+- ⬜ **O18 double-win / partition-heal.** Add a monotonic **generation/epoch** to each
+  replica binding; on membership heal run a reconcile pass that detects
+  `count(bound) > desired` for a replica id and yields the lower-epoch holder (reuse the
+  O14c yield machinery: stop via the O2 ignore-set, re-point binding). Filed in
+  `multireplica-fsm-rollup.md` (out-of-scope there) → needs its own plan `o18-binding-epoch.md`.
+- ⬜ **Reservation-aware gravity.** Provider is reservation-blind → distinct capsules herd
+  onto one node. Subtract in-flight/pending placements (and just-won, not-yet-running
+  replicas) from advertised headroom before scoring. Plan: extend `gravity-scoring-step2.md`.
+- ⬜ Snapshot GC/TTL + `MaxPerCapsule` eviction + standby-pin: add explicit tests + a live check.
+- ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M6 too.
+- ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
+
+## M2 — Security baseline  ← **beta blocker**
+_Goal: a stranger exposing `:9090` is not instantly owned. Architecture: TLS on the API by
+default; token auth layered on the existing mTLS interceptors (`api/auth/`)._
+
+- ⬜ **TLS-by-default for the API** (or explicit localhost-only bind as the safe default).
+  Wire the existing mTLS scaffold (`api/auth/mtls.go`) into `startAPIServer`; auto-generate
+  a cert from the cluster root key so it works out of the box; `--tls-skip-verify` is opt-in.
+- ⬜ **Bearer tokens + scopes** (carried from PROGRESS Next Steps). Issue/verify tokens,
+  coarse scopes (read / deploy / admin); `FALAK_TOKEN` + context-file token field already
+  exist client-side. Plan: `auth-hardening.md` (exists) → extend for API tokens.
+- ⬜ Audit log for control-plane mutations (create/delete/join/leave).
+- ⬜ Document the trust model (PSK = cluster admission; token = API authz; TLS = transport).
+
+## M3 — Operability & CLI  (🔄 plan ready)
+_Goal: installable, coherent, runs under systemd. Architecture in [`cli-restructure.md`]._
+
+- 🔄 **CLI restructure** — `daemon`→`agent`, `--node`→`--agent`, `node`=members only; env
+  vars (`FALAK_ADDR`/…); `--address`/`--tls-skip-verify` renames; XDG config; back-compat
+  aliases; keep multi-agent-per-host (user decision). [`cli-restructure.md`]
+- ⬜ **Config-file-first agent** — push `agent run`'s ~25 flags into the CUE `--config` file,
+  flags as overrides (unmaintainable in a systemd unit otherwise).
+- ⬜ **Packaging** — `Makefile` (`build`/`install` → `/usr/local/bin/falak`), `systemd`
+  unit (`packaging/falak.service`, runs `agent run --config /etc/falak/node.cue` as root
+  w/ rootful Podman socket), and an **OCI image**.
+- ⬜ Prominently document the **rootful-Podman + CRIU requirement** (and the no-snapshot
+  degraded mode) in install docs.
+
+## M4 — Observability  ← beta-wanted
+_Goal: operators can see inside a cluster. Architecture: reuse the metrics subsystem
+(`node/metrics`, SQLite + gopsutil) and expose it._
+
+- ⬜ **Prometheus `/metrics`** endpoint on the API (placement, election, snapshot, runtime, SWIM).
+- ⬜ **Daemon health/readiness** endpoints (distinct from cluster-member health) for liveness probes.
+- ⬜ Log-level hygiene (the deferred per-probe Debug logging, event-bus payload in published logs).
+
+## M5 — Storage (persistent volumes)  ← strongly wanted
+_Goal: stateful capsules. Plan already drafted: [`storage-module.md`]._
+
+- ⬜ Implement the storage module per `storage-module.md` — host-path / named volumes at
+  minimum; volume lifecycle tied to capsule; interaction with snapshot restore + placement
+  (a stateful replica is pinned to where its volume lives).
+- ⬜ CUE spec + proto + gossip for volume declarations; runtime mount wiring.
+
+## M6 — Testing & release hygiene  ← beta blocker
+_Goal: reliably green + proven under failure._
+
+- ⬜ **Green `-race` suite** — fix/quarantine O1 node-integration flake; document the
+  live-socket Podman test as skip-without-socket.
+- ⬜ **Chaos / soak** — kill-node loop, partition, disk-full, socket-loss harness. (Every
+  bug this session — O15/O16/O19 — was found by hand; automate that.)
+- ⬜ **Upgrade test** — rolling daemon upgrade + capsule-store schema migration end to end.
+- ⬜ Automated auth-hardening tests (carried from PROGRESS deferred).
+
+## M7 — Docs  ← beta blocker
+_Goal: a stranger can get started. Move from internal (`.claude/`, `BUGS`, `RETEST`) to public._
+
+- ⬜ Top-level `README.md` (what/why, quickstart).
+- ⬜ Concepts guide (capsule / orbit / gravity / momentum / snapshot / agent / cluster).
+- ⬜ Install guide (rootful Podman + CRIU, `make install`, systemd) + generalize `RETEST.md`
+  into a user "getting started / operations" guide.
+- ⬜ API reference (OpenAPI export from the gRPC/HTTP surface) + CUE `#Capsule` schema doc.
+- ⬜ Beta compatibility statement (what stability is / isn't promised during beta).
+
+## P — Post-beta (explicitly deferred)
+- ⏸ Ingress / external service exposure beyond per-replica host ports.
+- ⏸ Autoscaling polish + scheduling niceties (priority/preemption, quotas, bin-packing quality).
+- ⏸ Web dashboard on the API + SSE (carried from PROGRESS).
+- ⏸ macOS/Windows custom VM manager (Podman Machine for now; carried from PROGRESS).
+- ⏸ Multi-arch builds; containerd runtime backend; gVisor C/R when it matures.
+
+---
+
+## Progress log
+_Append dated one-liners as tasks move; keep the checkboxes above as the source of truth._
+
+- 2026-09-06 (S22): M0 — O15/O16/O19 fixed & committed (4f1913d, ebc392c); O16 live-verified.
+  O17 implementation in progress. CLI restructure (M3) plan approved & written. This roadmap created.
