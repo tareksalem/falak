@@ -662,6 +662,44 @@ Session 18 manual end-to-end pass.
 
 ## Fixed (manual testing pass)
 
+### F39. O17 — Capsule FSM couldn't represent a multi-replica capsule (election_won fired N times on one machine)
+
+**Observed (live, Session 22).** During multi-replica initial placement, replicas
+2..N logged `WinElectionWithBinding failed … No valid leaving transitions from
+state 'assigned' for trigger 'election_won'`. It limped through (the binding
+still landed via a redundant `handleElectionWon` mirror), but the capsule-level
+FSM was modeling a lie and the binding depended on the mirror by accident.
+
+**Root cause.** One `stateless` FSM per capsule, but each replica runs its own
+election and fires capsule-level triggers. The first `election_won` moves the FSM
+Electing→Assigned; the 2nd/3rd can't fire it again from Assigned. The same shape
+affects `execution_start`, `container_ready`, `node_failed`, `election_started` —
+handled inconsistently (some swallowed at Debug, `election_won` louder at Warn).
+
+**Fix (Session 22, architect-approved `multireplica-fsm-rollup.md`).** The
+capsule status is now an explicit **disciplined rollup**, not a per-replica FSM
+(the data plane reads `ReplicaState`, not capsule status — so no per-replica FSMs,
+no state renames). New `capsule/rollup.go` seam `Manager.advanceCapsule(id,
+trigger)` classifies each capsule-level fire via a pure per-(trigger,state) table:
+**advance** (legal → Fire), **redundant no-op** (a sibling replica already advanced
+the capsule → Debug, nil), or **illegal** (real bug → Warn + error). The wrappers
+(StartElection/WinElection/StartExecution/MarkRunning/MarkNodeFailed/Scale*) route
+through it. Crucially, illegal transitions still surface: `election_won` from
+announced/stopped, `container_ready` from assigned, etc. — the bugs the old Warn
+caught by accident. `node/election_handler.go WinElectionWithBinding` now records
+`AssignReplica` FIRST (its error propagates) and advances the FSM best-effort, so
+the durable binding no longer depends on the redundant mirror.
+
+**Out of scope (filed):** O18 double-win / partition-heal (same replicaID committed
+on two nodes) — invisible to both the FSM and last-writer-wins AssignReplica; needs
+a binding epoch + reconcile pass. Noted in code + `docs/BETA_ROADMAP.md` M1.
+
+**Status: Fixed (Session 22), unit-tested + build/vet green.** Tests: classifier
+table; 3-replica election_won (first advances, 2nd/3rd redundant no-ops with zero
+Warn, all 3 bindings recorded); won-without-election/after-stop and
+ready-without-executing still error; binding recorded independent of the mirror.
+O6 crash-downgrade, O14c yield, scale, and group re-election tests still pass.
+
 ### F38. O19 — Snapshot replication (O11) fully broken: transfer treats the single-file archive as a directory
 
 **Observed (live, Session 22).** Every cross-node snapshot push failed:

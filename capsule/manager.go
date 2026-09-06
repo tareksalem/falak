@@ -570,13 +570,23 @@ func (m *Manager) Announce(id CapsuleID) error {
 }
 
 // StartElection transitions Announced → Electing.
+//
+// Routed through the multi-replica rollup seam (advanceCapsule): a sibling
+// replica whose round already moved the capsule past Announced makes this a
+// redundant no-op (nil), while a fire from a terminal/created state surfaces as
+// an error. See rollup.go and .claude/plans/multireplica-fsm-rollup.md (O17).
 func (m *Manager) StartElection(id CapsuleID) error {
-	return m.Fire(id, TriggerElectionStarted)
+	return m.advanceCapsule(id, TriggerElectionStarted)
 }
 
 // WinElection transitions Electing → Assigned.
+//
+// Routed through the multi-replica rollup seam (advanceCapsule): after the
+// first replica wins (Electing → Assigned) a sibling replica's win is a
+// redundant no-op (nil), whereas won-without-election (from Announced) or
+// won-after-stop (from Stopped) surface as errors. See rollup.go (O17).
 func (m *Manager) WinElection(id CapsuleID) error {
-	return m.Fire(id, TriggerElectionWon)
+	return m.advanceCapsule(id, TriggerElectionWon)
 }
 
 // ElectionTimeout transitions Electing → Announced for a retry.
@@ -585,23 +595,35 @@ func (m *Manager) ElectionTimeout(id CapsuleID) error {
 }
 
 // StartExecution transitions Assigned → Executing.
+//
+// Routed through the multi-replica rollup seam (advanceCapsule): already
+// executing/running is a sibling redundancy (nil); out-of-order fires surface
+// as errors. See rollup.go (O17).
 func (m *Manager) StartExecution(id CapsuleID) error {
-	return m.Fire(id, TriggerExecutionStart)
+	return m.advanceCapsule(id, TriggerExecutionStart)
 }
 
 // MarkRunning transitions Executing → Running after the container is ready.
+//
+// Routed through the multi-replica rollup seam (advanceCapsule): a sibling
+// replica that already drove the capsule to Running makes this a redundant
+// no-op (nil), while ready-without-executing (from Assigned) surfaces as an
+// error. See rollup.go (O17).
 func (m *Manager) MarkRunning(id CapsuleID) error {
-	return m.Fire(id, TriggerContainerReady)
+	return m.advanceCapsule(id, TriggerContainerReady)
 }
 
 // MarkNodeFailed transitions a running capsule back to Announced after the
 // node hosting it lost the container (crash/removal), so a fresh election can
-// re-place it. Fires TriggerNodeFailed (Running → Announced). Returns the Fire
-// error if the capsule is not in a state that permits it; callers in the crash
-// path treat that as non-fatal (the capsule may already have been downgraded
-// by a sibling replica's crash event).
+// re-place it. Fires TriggerNodeFailed (Running → Announced).
+//
+// Routed through the multi-replica rollup seam (advanceCapsule): if a sibling
+// replica's crash event already downgraded the capsule (Announced/Electing/
+// Assigned/Executing) this is a redundant no-op (nil), not an error — the crash
+// path no longer needs to swallow a rejection at Debug. From created/stopping/
+// stopped there is nothing running to fail and the call surfaces an error.
 func (m *Manager) MarkNodeFailed(id CapsuleID) error {
-	return m.Fire(id, TriggerNodeFailed)
+	return m.advanceCapsule(id, TriggerNodeFailed)
 }
 
 // MarkGroupRunning transitions a group capsule from Announced to Running by
@@ -630,18 +652,26 @@ func (m *Manager) MarkStopped(id CapsuleID) error {
 }
 
 // NodeFailed transitions Running → Announced for fast re-election on the mesh.
+//
+// Routed through the multi-replica rollup seam (advanceCapsule) — same
+// classification as MarkNodeFailed (they fire the same trigger).
 func (m *Manager) NodeFailed(id CapsuleID) error {
-	return m.Fire(id, TriggerNodeFailed)
+	return m.advanceCapsule(id, TriggerNodeFailed)
 }
 
-// ScaleUp transitions Running → Announced to trigger a new election for an additional replica.
+// ScaleUp transitions Running → Announced to trigger a new election for an
+// additional replica. TriggerScaleUpNeeded is not a multi-replica rollup
+// trigger, so advanceCapsule falls back to a permit-check: it advances when the
+// FSM permits it and surfaces an error otherwise (preserving the prior
+// error-on-illegal behavior).
 func (m *Manager) ScaleUp(id CapsuleID) error {
-	return m.Fire(id, TriggerScaleUpNeeded)
+	return m.advanceCapsule(id, TriggerScaleUpNeeded)
 }
 
-// ScaleDown transitions Running → Stopping to remove a replica.
+// ScaleDown transitions Running → Stopping to remove a replica. Routed through
+// advanceCapsule with the same permit-check fallback as ScaleUp.
 func (m *Manager) ScaleDown(id CapsuleID) error {
-	return m.Fire(id, TriggerScaleDownNeeded)
+	return m.advanceCapsule(id, TriggerScaleDownNeeded)
 }
 
 // getLifecycle returns the lifecycle machine for a capsule, or nil if absent.

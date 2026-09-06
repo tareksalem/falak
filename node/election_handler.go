@@ -23,6 +23,7 @@ import (
 // only knows about the narrow LifecycleController interface).
 type electionLifecycleAdapter struct {
 	manager *capsule.Manager
+	logger  *zap.Logger
 }
 
 func (a *electionLifecycleAdapter) StartElection(id capsule.CapsuleID) error {
@@ -33,21 +34,40 @@ func (a *electionLifecycleAdapter) WinElection(id capsule.CapsuleID) error {
 	return a.manager.WinElection(id)
 }
 
-// WinElectionWithBinding drives the Win FSM transition (Electing →
-// Assigned) and then records the replica→node binding durably via
-// AssignReplica, returning the first error. The election manager calls
-// this on the Won path BEFORE releasing its in-flight local claim slot so
-// the binding is visible to gravity.NodesRunningCapsule the instant the
-// slot frees — preserving multi-replica self-anti-affinity through durable
-// state instead of a retained slot.
+// WinElectionWithBinding records the replica→node binding durably and then
+// advances the capsule-level rollup FSM best-effort.
 //
-// AssignReplica is idempotent, so the redundant mirror performed by the
-// handleElectionWon subscriber on the winning node is harmless.
+// Ordering is load-bearing (O17). AssignReplica is the durable per-replica
+// truth the data plane reads (ReplicaState NodeID/IP/Ports); the capsule status
+// is only an observability rollup projected on top. So the binding is recorded
+// FIRST and its error is the one that propagates — the election manager calls
+// this on the Won path BEFORE releasing its in-flight local claim slot, so the
+// binding is visible to gravity.NodesRunningCapsule the instant the slot frees,
+// preserving multi-replica self-anti-affinity through durable state.
+//
+// The capsule-FSM advance goes through the manager's rollup seam
+// (Manager.WinElection → advanceCapsule): a legal Electing→Assigned advances; a
+// sibling replica that already advanced the capsule is a redundant no-op (nil);
+// a genuinely illegal fire (won-without-election / won-after-stop) is logged at
+// Warn by the seam and returned here — we log it and do NOT propagate it,
+// because the binding above is already durable and correct. Nothing depends on
+// the redundant handleElectionWon mirror any more; it stays only as an
+// idempotent AssignReplica backstop.
+//
+// O18 (out of scope): a double-win / partition-heal where two nodes commit the
+// same replicaID is invisible to both this FSM advance and last-writer-wins
+// AssignReplica. See .claude/plans/multireplica-fsm-rollup.md.
 func (a *electionLifecycleAdapter) WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string) error {
-	if err := a.manager.WinElection(id); err != nil {
+	if err := a.manager.AssignReplica(id, replicaID, nodeID); err != nil {
 		return err
 	}
-	return a.manager.AssignReplica(id, replicaID, nodeID)
+	if err := a.manager.WinElection(id); err != nil && a.logger != nil {
+		a.logger.Debug("capsule FSM advance on win not applied (binding already durable)",
+			zap.String("capsule_id", id.String()),
+			zap.String("replica_id", string(replicaID)),
+			zap.Error(err))
+	}
+	return nil
 }
 
 func (a *electionLifecycleAdapter) ElectionTimeout(id capsule.CapsuleID) error {

@@ -149,16 +149,17 @@ func TestMarkNodeFailed(t *testing.T) {
 		t.Fatalf("Create failed: %v", err)
 	}
 
-	// Create auto-announces; from a non-Running state MarkNodeFailed must be
-	// rejected and leave the state untouched.
+	// Create auto-announces. Under the O17 multi-replica rollup, node_failed
+	// from Announced is a REDUNDANT NO-OP (a sibling replica already downgraded
+	// the capsule), not an error: it returns nil and leaves the state untouched.
 	if got, _ := mgr.Status(c.ID); got != enums.CapsuleStatusEnum.Announced() {
 		t.Fatalf("setup: expected Announced, got %s", got)
 	}
-	if err := mgr.MarkNodeFailed(c.ID); err == nil {
-		t.Error("MarkNodeFailed from Announced should be rejected")
+	if err := mgr.MarkNodeFailed(c.ID); err != nil {
+		t.Errorf("MarkNodeFailed from Announced should be a redundant no-op (nil), got %v", err)
 	}
 	if got, _ := mgr.Status(c.ID); got != enums.CapsuleStatusEnum.Announced() {
-		t.Errorf("state should be unchanged after rejected downgrade, got %s", got)
+		t.Errorf("state should be unchanged after redundant downgrade, got %s", got)
 	}
 
 	// Drive the full forward chain to Running.

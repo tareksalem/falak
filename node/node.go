@@ -1459,7 +1459,7 @@ func (n *Node) initializeElectionManager() error {
 
 	capsMgr := n.capsuleHandler.Manager()
 	store := &electionStoreAdapter{manager: capsMgr}
-	lifecycle := &electionLifecycleAdapter{manager: capsMgr}
+	lifecycle := &electionLifecycleAdapter{manager: capsMgr, logger: n.logger.Named("election.lifecycle")}
 	sink := &electionEventSink{
 		bus:    n.eventBus,
 		nodeID: n.id.String(),
