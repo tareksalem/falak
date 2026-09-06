@@ -50,10 +50,21 @@ sudo criu check                                   # expect "Looks good."
 
 # Clean slate (removes ALL per-node state: DBs, keys, snapshots)
 sudo /tmp/falak daemon stop 2>/dev/null
-pkill -f "falak daemon start" 2>/dev/null
-sudo rm -rf /root/.local/share/falak/node*
+sudo pkill -9 -f "falak daemon start" 2>/dev/null
+sudo sh -c 'rm -rf /root/.local/share/falak/node*'
 sudo podman rm -f $(sudo podman ps -aq --filter name=falak-) 2>/dev/null
 ```
+
+> **zsh gotcha:** run the wipe as `sudo sh -c 'rm -rf …/node*'`, NOT
+> `sudo rm -rf …/node*`. zsh expands the `node*` glob as *your* user before
+> `sudo` runs; it can't read inside `/root/`, so it matches nothing and aborts
+> with `no matches found`. Letting the root shell expand the glob fixes it.
+
+> **Rebuild gotcha:** after `go build -o /tmp/falak`, a still-running daemon
+> keeps executing the OLD binary. Any fix that changes daemon behavior needs the
+> daemons **stopped and restarted** on the new `/tmp/falak` — rebuilding alone
+> does nothing. (A capsule already gossiped by an old daemon also stays broken
+> in peers' stores until re-created; wipe + redeploy for a clean check.)
 
 Open 3 terminals (T1/T2/T3) for daemons, plus one for CLI/observation.
 
@@ -157,6 +168,24 @@ sudo podman ps --format '{{.Names}}'
 **spread across nodes** — not all on node1 (O9/O10). Before this work: all
 scored 0 → node1 won everything.
 
+**✅ O16 — every replica publishes a host port on every node.** Deploy ONE
+capsule with 3 replicas (the `testing/cap-api.cue` fixture is `replicas: {min:
+3}`, no host port → auto-assign):
+```bash
+cd /media/tarek/B/ideas/falak
+sudo /tmp/falak --insecure --node node1 capsule create -f ./testing/cap-api.cue --cluster=$CLUSTER
+sleep 8
+sudo podman ps --format '{{.Names}}  {{.Ports}}' | grep falak-
+```
+Expect **all three** `falak-<id>-0/-1/-2` with a **distinct** `0.0.0.0:PORT->80/tcp`,
+one per node. Before O16 only the replica on the **origin node** (where `capsule
+create` ran) had a port — the other nodes learned the capsule via gossip, which
+dropped `Network.Ports` (and the rest of the runtime config), so their replicas
+cold-started portless. Confirm the resolved ports also show in the API view:
+```bash
+sudo /tmp/falak --insecure --node node1 capsule get <id> -o json | grep -iA3 '"ports"\|"ip"'
+```
+
 ---
 
 ## Step 5 — Node failure: single winner, no split-brain / no double-winner  (O14, O14c)
@@ -205,9 +234,9 @@ member container.
 ## Cleanup
 
 ```bash
-sudo /tmp/falak daemon stop         # each terminal, or: pkill -9 -f "falak daemon start"
+sudo /tmp/falak daemon stop         # each terminal, or: sudo pkill -9 -f "falak daemon start"
 sudo podman rm -f $(sudo podman ps -aq --filter name=falak-) 2>/dev/null
-sudo rm -rf /root/.local/share/falak/node*
+sudo sh -c 'rm -rf /root/.local/share/falak/node*'   # sh -c so the root shell expands the glob
 ```
 
 ---
@@ -238,6 +267,7 @@ Those two cover the bulk of the recent work.
 | O14 no split-brain (single winner) | Step 5 |
 | O14c no double-winner | Step 5 |
 | O15 host-port re-published on restore | Step 2, 6 |
+| O16 full runtime config (incl. ports) survives gossip | Step 4 |
 
 Notes: snapshotting needs CRIU (v4.2 built from source on kernel 6.17) + the
 **rootful** Podman socket (`--runtime-socket=/run/podman/podman.sock`) and the
