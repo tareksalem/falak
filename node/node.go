@@ -31,6 +31,7 @@ import (
 	"github.com/tareksalem/falak/node/metrics"
 	"github.com/tareksalem/falak/node/phonebook"
 	"github.com/tareksalem/falak/node/reliability"
+	"github.com/tareksalem/falak/node/reservation"
 	nodesync "github.com/tareksalem/falak/node/sync"
 	falakrt "github.com/tareksalem/falak/runtime"
 	"github.com/tareksalem/falak/shared"
@@ -158,6 +159,12 @@ type Node struct {
 	// event bus for capsule lifecycle outcomes and maintains the decayed
 	// execution-reliability score read by the election gravity calculator.
 	reliabilityTracker *reliability.Tracker
+
+	// reservationTracker records replicas this node has WON but not yet
+	// observed Running and exposes the aggregate resource debit to the
+	// election gravity provider, so a burst of distinct deploys does not herd
+	// onto one node (reservation-aware gravity, M1).
+	reservationTracker *reservation.Tracker
 
 	// Election manager (created at Start, joins each cluster's election
 	// topic as the node joins them). Decides which node runs each capsule
@@ -786,6 +793,12 @@ func (n *Node) cleanup() {
 	// its final counters before the metrics data dir is otherwise quiesced.
 	if n.reliabilityTracker != nil {
 		n.reliabilityTracker.Stop()
+	}
+
+	// Stop the reservation tracker (event subscriptions) before the metrics
+	// subsystem quiesces; it is in-memory only so there is nothing to persist.
+	if n.reservationTracker != nil {
+		n.reservationTracker.Stop()
 	}
 
 	// Stop metrics manager (collector loop, publisher topics, subscriber goroutines).
@@ -1472,6 +1485,20 @@ func (n *Node) initializeElectionManager() error {
 	if n.reliabilityTracker != nil {
 		providerOpts = append(providerOpts, metrics.WithExecutionReliability(n.reliabilityTracker))
 	}
+
+	// Reservation-aware gravity (M1): the tracker records replicas this node
+	// wins and debits their requested resources from advertised free headroom
+	// until the container is observed Running (or terminally released). Built
+	// here — capsMgr and the event bus are both live — and read by the gravity
+	// provider so a burst of distinct deploys does not herd onto one node.
+	n.reservationTracker = reservation.NewTracker(
+		n.id.String(), n.eventBus,
+		reservation.WithCapsuleResourceLookup(&reservationCapsuleLookup{manager: capsMgr}),
+		reservation.WithLogger(n.logger.Named("reservation")),
+	)
+	n.reservationTracker.Start(n.ctx)
+	providerOpts = append(providerOpts, metrics.WithReservations(n.reservationTracker))
+
 	provider := metrics.NewProvider(n.metricsManager, n.phonebook, n.id.String(), providerOpts...)
 
 	// Wire the capsule store as the gravity target lookup so

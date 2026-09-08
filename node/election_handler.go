@@ -127,6 +127,28 @@ func (l *electionCapsuleLookup) NodesRunningCapsule(clusterPath, capsuleName str
 	return out
 }
 
+// reservationCapsuleLookup implements reservation.CapsuleResourceLookup by
+// resolving a capsule's requested resources (the guaranteed reservation
+// fields the gravity calculator scores against) from the local capsule
+// Manager. The win events the reservation tracker consumes carry only ids;
+// this adapter turns an id into the CPU/mem numbers to reserve.
+type reservationCapsuleLookup struct {
+	manager *capsule.Manager
+}
+
+// ResourcesFor returns the capsule's requested CPU cores and memory (MB), with
+// ok=false when the capsule is unknown locally (nothing is then reserved).
+func (l *reservationCapsuleLookup) ResourcesFor(clusterPath, capsuleID string) (int32, int64, bool) {
+	if l == nil || l.manager == nil {
+		return 0, 0, false
+	}
+	c := l.manager.Get(capsule.CapsuleID(capsuleID))
+	if c == nil {
+		return 0, 0, false
+	}
+	return c.Spec.Resources.CPUCores, c.Spec.Resources.MemoryMB, true
+}
+
 // electionSnapshotLookup implements gravity.SnapshotLookup by querying the
 // node's local snapshot.Store. It surfaces both snapshot presence and
 // freshness (age + TTL) so the gravity snapshot-locality factor can

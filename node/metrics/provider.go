@@ -40,6 +40,28 @@ type ExecutionReliabilityReader interface {
 	Current() float64
 }
 
+// ReservationReader supplies the aggregate resources the local node has
+// committed to replicas it has WON but not yet observed Running. Measured
+// metrics (gopsutil / runtime CPU+mem) lag behind a fresh win by seconds, so
+// during a burst deploy the advertised headroom would not drop as the node
+// accumulates winnings and the same node keeps winning. Subtracting these
+// reservations at the gravity read seam makes the node's own advertised
+// headroom reflect its pending winnings — the anti-herding fix.
+//
+// The Provider only READS it — the reservation tracker owns the state and its
+// mutation (it subscribes to the event bus). Kept as a narrow interface so the
+// metrics package stays free of the reservation package and there is no import
+// cycle. The subtraction is applied ONLY in this read path; the stored
+// phonebook metrics and the metrics snapshot stay honest (they feed
+// health/eviction/sync and observability), exactly the seam discipline of the
+// O9-B reliability prior above.
+type ReservationReader interface {
+	// Reserved returns the aggregate requested CPU cores and memory (MB)
+	// currently reserved by pending local wins. Node-global (physical
+	// resources are shared across clusters).
+	Reserved() (cpuCores int32, memoryMB int64)
+}
+
 // Provider adapts the metrics Manager and the phonebook to the
 // gravity.StateProvider interface used by the election package. It is
 // the seam where election (which knows nothing about phonebook or
@@ -74,6 +96,12 @@ type Provider struct {
 	// nil. It matches the tracker's zero-history prior (0.8) so behaviour is
 	// continuous whether or not a tracker is wired.
 	neutralExecutionReliability float64
+
+	// reservations supplies the pending-win resource debit subtracted from
+	// advertised free headroom. When nil (tests, bootstrap before the tracker
+	// is wired) buildState applies no debit — behaviour is identical to the
+	// pre-reservation Provider.
+	reservations ReservationReader
 }
 
 // ProviderOption configures a Provider.
@@ -106,6 +134,16 @@ func WithNeutralReliability(v float64) ProviderOption {
 func WithExecutionReliability(r ExecutionReliabilityReader) ProviderOption {
 	return func(p *Provider) {
 		p.execReliability = r
+	}
+}
+
+// WithReservations wires the pending-win reservation reader (the tracker) into
+// the provider's read path so advertised free headroom reflects replicas this
+// node has won but not yet started. Without it, no reservation debit is
+// applied (behaviour identical to the pre-reservation Provider).
+func WithReservations(r ReservationReader) ProviderOption {
+	return func(p *Provider) {
+		p.reservations = r
 	}
 }
 
@@ -207,7 +245,8 @@ func (p *Provider) buildState(
 		ExecutionReliability: execReliability,
 	}
 
-	// If we have a fresh snapshot, use it for resource fields.
+	// If we have a fresh snapshot, use it for resource fields; otherwise fall
+	// back to phonebook capabilities for nodes without fresh metrics.
 	if !snap.CapturedAt.IsZero() {
 		state.Resources = gravity.Resources{
 			CPUCoresTotal: snap.CPU.Cores,
@@ -217,11 +256,7 @@ func (p *Provider) buildState(
 			DiskMBTotal:   snap.Disk.TotalMB,
 			DiskMBFree:    snap.Disk.FreeMB,
 		}
-		return state
-	}
-
-	// Fall back to phonebook capabilities for nodes without fresh metrics.
-	if caps := entry.Capabilities; caps != nil {
+	} else if caps := entry.Capabilities; caps != nil {
 		state.Resources = gravity.Resources{
 			CPUCoresTotal: caps.CPUCores,
 			CPUCoresFree:  caps.CPUCores, // assume empty until we hear otherwise
@@ -231,7 +266,35 @@ func (p *Provider) buildState(
 			DiskMBFree:    caps.DiskGB * 1024,
 		}
 	}
+
+	// Reservation-aware headroom (M1): subtract the resources this node has
+	// won-but-not-yet-started from advertised free CPU/mem so a burst of
+	// distinct deploys does not herd onto one node. Applied ONLY here at the
+	// gravity read seam — the snapshot and phonebook stay untouched. buildState
+	// is reached only for the local node (self-scored gravity), and reservations
+	// are node-global, so subtracting the aggregate is correct for every
+	// cluster's read.
+	p.applyReservations(&state.Resources)
 	return state
+}
+
+// applyReservations subtracts the local node's pending-win reservations from
+// advertised free CPU/mem, clamped at >= 0 so headroom never goes negative.
+// No-op when no reservation reader is wired.
+func (p *Provider) applyReservations(r *gravity.Resources) {
+	if p.reservations == nil {
+		return
+	}
+	cpu, mem := p.reservations.Reserved()
+	if cpu <= 0 && mem <= 0 {
+		return
+	}
+	if r.CPUCoresFree -= cpu; r.CPUCoresFree < 0 {
+		r.CPUCoresFree = 0
+	}
+	if r.MemoryMBFree -= mem; r.MemoryMBFree < 0 {
+		r.MemoryMBFree = 0
+	}
 }
 
 // computeFreeCPU translates "X cores at Y% usage" into "Z free cores"
