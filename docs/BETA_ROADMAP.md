@@ -58,9 +58,10 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   `count(bound) > desired` for a replica id and yields the lower-epoch holder (reuse the
   O14c yield machinery: stop via the O2 ignore-set, re-point binding). Filed in
   `multireplica-fsm-rollup.md` (out-of-scope there) → needs its own plan `o18-binding-epoch.md`.
-- ⬜ **Reservation-aware gravity.** Provider is reservation-blind → distinct capsules herd
-  onto one node. Subtract in-flight/pending placements (and just-won, not-yet-running
-  replicas) from advertised headroom before scoring. Plan: extend `gravity-scoring-step2.md`.
+- ✅ **Reservation-aware gravity** (commit a579d82). `node/reservation.Tracker` reserves the
+  capsule's requested CPU/mem on local ElectionWon, releases on Running (double-count guard)
+  + terminal outcomes, TTL backstop; provider subtracts live reservations from free headroom
+  at the gravity read seam. Stops the burst-herding onto one node.
 - ⬜ Snapshot GC/TTL + `MaxPerCapsule` eviction + standby-pin: add explicit tests + a live check.
 - ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M3 too.
 - ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
@@ -146,3 +147,6 @@ _Append dated one-liners as tasks move; keep the checkboxes above as the source 
 - 2026-09-06 (S22): M0 — O15/O16/O19 fixed & committed (4f1913d, ebc392c); O16 live-verified;
   O17 disciplined-rollup fixed & committed (09af1e4). M4 CLI restructure plan approved & written
   (`cli-restructure.md`), not yet implemented. Roadmap created (251cd09) and reordered by priority.
+- 2026-09-06 (S22): M1 — reservation-aware gravity committed (a579d82). O18 binding-epoch design
+  approved (`o18-binding-epoch.md`), implementing next in main tree. M2 security design banked
+  (`api-security-m2.md`), implementation deferred (sequences against M4 CLI, shared cmd/falak/).
