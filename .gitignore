@@ -3,6 +3,11 @@ tmp/
 .claude/
 .vscode/
 certs
+# The bare `certs` above is meant for generated TLS material, but it also
+# matches the node/auth/certs SOURCE package (any path component named certs).
+# Re-include that package so it stays under version control.
+!node/auth/certs/
+!node/auth/certs/**
 CLAUDE.md
 logs
 *.log
