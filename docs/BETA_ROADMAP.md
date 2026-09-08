@@ -8,23 +8,33 @@ that assessment into architecture + tasks + progress tracking.
 Each task links its design plan (`.claude/plans/*.md`, local-only) or bug id
 (`docs/BUGS.md`) where one exists.
 
-## Milestone summary
+**Milestones are ordered most-important → least-important** — this list _is_ the
+priority. Do them roughly top-to-bottom; the four marked **blocker** gate the beta.
+
+## Milestone summary (in priority order)
 
 | # | Milestone | Theme | Status | Gate to beta |
 |---|---|---|---|---|
-| M0 | In-flight correctness | finish this session's fixes | 🔄 | yes |
+| M0 | In-flight correctness | finish this session's fixes | 🔄 | **yes (blocker)** |
 | M1 | Correctness & HA safety | partitions, placement fairness | ⬜ | **yes (blocker)** |
 | M2 | Security baseline | TLS + token auth | ⬜ | **yes (blocker)** |
-| M3 | Operability & CLI | command tree + packaging | 🔄 | yes |
-| M4 | Observability | metrics + health endpoints | ⬜ | yes |
-| M5 | Storage | persistent volumes | ⬜ | strongly wanted |
-| M6 | Testing & release hygiene | green + soak | ⬜ | yes |
-| M7 | Docs | user-facing docs | ⬜ | yes |
+| M3 | Testing & release hygiene | green + soak (proves M0–M2) | ⬜ | **yes (blocker)** |
+| M4 | Operability & CLI | command tree + packaging (can install?) | 🔄 | yes |
+| M5 | Docs | user-facing docs (can learn it?) | ⬜ | yes |
+| M6 | Observability | metrics + health endpoints | ⬜ | wanted |
+| M7 | Storage | persistent volumes | ⬜ | wanted (can ship stateless-first) |
 | P | Post-beta | ingress, autoscale, dashboard | ⏸ | no |
 
+_Why this order:_ correctness first (M0/M1) — never ship wrong behavior; then
+security (M2) — a public endpoint must not be trivially owned; then testing (M3) —
+it proves M0–M2 hold and stops regressions; then the ship-ability basics, install
+(M4) and docs (M5); observability (M6) matters but basic logging degrades OK for a
+beta; storage (M7) is a big feature a beta can ship without (stateless-first, with
+volumes flagged as coming).
+
 Carried over from `.claude/PROGRESS.md` "Next Steps" (pre-beta backlog): **storage
-module** → M5, **bearer tokens + scopes** → M2, **API hardening (rate-limit, audit,
-OpenAPI)** → M2/M4, **web dashboard** → Post-beta, **auth-hardening tests** → M6,
+module** → M7, **bearer tokens + scopes** → M2, **API hardening (rate-limit, audit,
+OpenAPI)** → M2/M6, **web dashboard** → Post-beta, **auth-hardening tests** → M3,
 **macOS/Windows VM manager** → Post-beta.
 
 ---
@@ -52,7 +62,7 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   onto one node. Subtract in-flight/pending placements (and just-won, not-yet-running
   replicas) from advertised headroom before scoring. Plan: extend `gravity-scoring-step2.md`.
 - ⬜ Snapshot GC/TTL + `MaxPerCapsule` eviction + standby-pin: add explicit tests + a live check.
-- ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M6 too.
+- ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M3 too.
 - ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
 
 ## M2 — Security baseline  ← **beta blocker**
@@ -68,7 +78,19 @@ default; token auth layered on the existing mTLS interceptors (`api/auth/`)._
 - ⬜ Audit log for control-plane mutations (create/delete/join/leave).
 - ⬜ Document the trust model (PSK = cluster admission; token = API authz; TLS = transport).
 
-## M3 — Operability & CLI  (🔄 plan ready)
+## M3 — Testing & release hygiene  ← **beta blocker**
+_Goal: reliably green + proven under failure. Ranked here because it proves M0–M2
+actually hold and stops regressions — the correctness/trust work is worthless if it
+silently rots._
+
+- ⬜ **Green `-race` suite** — fix/quarantine O1 node-integration flake; document the
+  live-socket Podman test as skip-without-socket.
+- ⬜ **Chaos / soak** — kill-node loop, partition, disk-full, socket-loss harness. (Every
+  bug this session — O15/O16/O19 — was found by hand; automate that.)
+- ⬜ **Upgrade test** — rolling daemon upgrade + capsule-store schema migration end to end.
+- ⬜ Automated auth-hardening tests (carried from PROGRESS deferred).
+
+## M4 — Operability & CLI  (🔄 plan ready)  ← beta blocker (can a stranger install & run it?)
 _Goal: installable, coherent, runs under systemd. Architecture in [`cli-restructure.md`]._
 
 - 🔄 **CLI restructure** — `daemon`→`agent`, `--node`→`--agent`, `node`=members only; env
@@ -82,33 +104,7 @@ _Goal: installable, coherent, runs under systemd. Architecture in [`cli-restruct
 - ⬜ Prominently document the **rootful-Podman + CRIU requirement** (and the no-snapshot
   degraded mode) in install docs.
 
-## M4 — Observability  ← beta-wanted
-_Goal: operators can see inside a cluster. Architecture: reuse the metrics subsystem
-(`node/metrics`, SQLite + gopsutil) and expose it._
-
-- ⬜ **Prometheus `/metrics`** endpoint on the API (placement, election, snapshot, runtime, SWIM).
-- ⬜ **Daemon health/readiness** endpoints (distinct from cluster-member health) for liveness probes.
-- ⬜ Log-level hygiene (the deferred per-probe Debug logging, event-bus payload in published logs).
-
-## M5 — Storage (persistent volumes)  ← strongly wanted
-_Goal: stateful capsules. Plan already drafted: [`storage-module.md`]._
-
-- ⬜ Implement the storage module per `storage-module.md` — host-path / named volumes at
-  minimum; volume lifecycle tied to capsule; interaction with snapshot restore + placement
-  (a stateful replica is pinned to where its volume lives).
-- ⬜ CUE spec + proto + gossip for volume declarations; runtime mount wiring.
-
-## M6 — Testing & release hygiene  ← beta blocker
-_Goal: reliably green + proven under failure._
-
-- ⬜ **Green `-race` suite** — fix/quarantine O1 node-integration flake; document the
-  live-socket Podman test as skip-without-socket.
-- ⬜ **Chaos / soak** — kill-node loop, partition, disk-full, socket-loss harness. (Every
-  bug this session — O15/O16/O19 — was found by hand; automate that.)
-- ⬜ **Upgrade test** — rolling daemon upgrade + capsule-store schema migration end to end.
-- ⬜ Automated auth-hardening tests (carried from PROGRESS deferred).
-
-## M7 — Docs  ← beta blocker
+## M5 — Docs  ← beta blocker (can a stranger learn it?)
 _Goal: a stranger can get started. Move from internal (`.claude/`, `BUGS`, `RETEST`) to public._
 
 - ⬜ Top-level `README.md` (what/why, quickstart).
@@ -117,6 +113,23 @@ _Goal: a stranger can get started. Move from internal (`.claude/`, `BUGS`, `RETE
   into a user "getting started / operations" guide.
 - ⬜ API reference (OpenAPI export from the gRPC/HTTP surface) + CUE `#Capsule` schema doc.
 - ⬜ Beta compatibility statement (what stability is / isn't promised during beta).
+
+## M6 — Observability  ← wanted (basic logging degrades OK for beta)
+_Goal: operators can see inside a cluster. Architecture: reuse the metrics subsystem
+(`node/metrics`, SQLite + gopsutil) and expose it._
+
+- ⬜ **Prometheus `/metrics`** endpoint on the API (placement, election, snapshot, runtime, SWIM).
+- ⬜ **Daemon health/readiness** endpoints (distinct from cluster-member health) for liveness probes.
+- ⬜ Log-level hygiene (the deferred per-probe Debug logging, event-bus payload in published logs).
+
+## M7 — Storage (persistent volumes)  ← wanted (a beta can ship stateless-first)
+_Goal: stateful capsules. Plan already drafted: [`storage-module.md`]. Ranked last of the
+pre-beta set because a beta can ship stateless-only with volumes flagged as coming._
+
+- ⬜ Implement the storage module per `storage-module.md` — host-path / named volumes at
+  minimum; volume lifecycle tied to capsule; interaction with snapshot restore + placement
+  (a stateful replica is pinned to where its volume lives).
+- ⬜ CUE spec + proto + gossip for volume declarations; runtime mount wiring.
 
 ## P — Post-beta (explicitly deferred)
 - ⏸ Ingress / external service exposure beyond per-replica host ports.
@@ -130,5 +143,6 @@ _Goal: a stranger can get started. Move from internal (`.claude/`, `BUGS`, `RETE
 ## Progress log
 _Append dated one-liners as tasks move; keep the checkboxes above as the source of truth._
 
-- 2026-09-06 (S22): M0 — O15/O16/O19 fixed & committed (4f1913d, ebc392c); O16 live-verified.
-  O17 implementation in progress. CLI restructure (M3) plan approved & written. This roadmap created.
+- 2026-09-06 (S22): M0 — O15/O16/O19 fixed & committed (4f1913d, ebc392c); O16 live-verified;
+  O17 disciplined-rollup fixed & committed (09af1e4). M4 CLI restructure plan approved & written
+  (`cli-restructure.md`), not yet implemented. Roadmap created (251cd09) and reordered by priority.
