@@ -103,10 +103,20 @@ func (m *Manager) runGroupElection(
 	claimsCh, cancelListen := topic.ListenGroup(string(req.GroupID), 16)
 	defer cancelListen()
 
+	// O18 group round term: the election term this round bids for the group's
+	// member bindings, read ONCE at round start from durable state. It is the
+	// group twin of the single-replica roundTerm — observedGroupEpoch is the
+	// max Epoch across every member's replica "0" binding, so a group
+	// re-election after a member/node crash (members at term T) bids T+1 and
+	// its winning bindings supersede the corpse's persisted term-T bindings.
+	// Frozen onto every member binding on the Won path (AssignReplicaWithKey);
+	// keyed FIRST by isBetterGroup so a higher-term rival wins ahead of score.
+	groupRoundTerm := observedGroupEpoch(members) + 1
+
 	calc := m.calculatorFor(req.ClusterPath)
 	state, err := m.provider.LocalNode(req.ClusterPath)
 	if err != nil {
-		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "local node state lookup failed: "+err.Error())
+		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "local node state lookup failed: "+err.Error())
 		return
 	}
 
@@ -132,7 +142,7 @@ func (m *Manager) runGroupElection(
 		// to surface the local diagnostic, not chain into a remote
 		// outcome that the subscriber will pick up anyway through the
 		// winner's publish.
-		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, reason)
+		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, reason)
 		return
 	}
 
@@ -155,21 +165,21 @@ func (m *Manager) runGroupElection(
 	if offset > 0 {
 		select {
 		case <-ctx.Done():
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case rival, ok := <-claimsCh:
 			// Closed channel (listener replaced or topic stopped) yields
 			// !ok; treat as no rival and fall through to publish.
 			// isBetterGroup also guards against a nil rival as
 			// defense-in-depth.
-			if ok && isBetterGroup(rival, score, offset, m.nodeID) {
+			if ok && isBetterGroup(rival, groupRoundTerm, score, offset, m.nodeID) {
 				m.recordReservation(req, rival.NodeId, rival.GravityScore)
-				m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, "")
+				m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, rival.GroupEpoch, rival.OffsetMicros, "")
 				return
 			}
 		case <-time.After(offset):
 		case <-time.After(time.Until(deadline)):
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "group election timeout")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "group election timeout")
 			return
 		}
 	}
@@ -216,7 +226,7 @@ func (m *Manager) runGroupElection(
 		// picture rather than the stale snapshot from round start.
 		state, err = m.provider.LocalNode(req.ClusterPath)
 		if err != nil {
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "local node state lookup failed: "+err.Error())
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "local node state lookup failed: "+err.Error())
 			return
 		}
 		fit = calc.CalculateCombinedFit(members, state)
@@ -256,6 +266,11 @@ func (m *Manager) runGroupElection(
 		GravityScore:    score,
 		TimestampMicros: publishAt.UnixMicro(),
 		OffsetMicros:    offset.Microseconds(),
+		// O18: bid the group round term. Peers key isBetterGroup on this epoch
+		// FIRST, so a claim carrying a higher observed group term supersedes a
+		// lower one before score is consulted. Frozen onto every member replica
+		// "0" binding on the Won path (AssignReplicaWithKey).
+		GroupEpoch: groupRoundTerm,
 	}
 	for _, id := range req.MemberIDs {
 		claim.MemberIds = append(claim.MemberIds, string(id))
@@ -267,7 +282,7 @@ func (m *Manager) runGroupElection(
 		m.logger.Warn("group claim publish failed",
 			zap.String("group", string(req.GroupID)),
 			zap.Error(err))
-		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "publish failed: "+err.Error())
+		m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "publish failed: "+err.Error())
 		return
 	}
 	pubCancel()
@@ -287,14 +302,14 @@ func (m *Manager) runGroupElection(
 			// on the same node after a member crash. reportGroup's Won arm
 			// does NOT release — that would double-release.
 			m.releaseLocalGroupClaim(req.GroupID)
-			m.reportGroup(req, GroupClaimOutcomeEnum.Won(), m.nodeID, score, "")
-			m.reconcileGroupAfterWin(ctx, req, score, offset, claimsCh)
+			m.reportGroup(req, GroupClaimOutcomeEnum.Won(), m.nodeID, score, groupRoundTerm, offset.Microseconds(), "")
+			m.reconcileGroupAfterWin(ctx, req, groupRoundTerm, score, offset, claimsCh)
 			return
 		}
 		select {
 		case <-ctx.Done():
 			m.releaseLocalGroupClaim(req.GroupID)
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case rival, ok := <-claimsCh:
 			if !ok {
@@ -309,10 +324,12 @@ func (m *Manager) runGroupElection(
 			// OffsetMicros), NOT any wall-clock time. Offset is a pure
 			// duration, so this comparison is identical on every node
 			// regardless of clock skew. timestamp_micros is not consulted.
-			if isBetterGroup(rival, score, offset, m.nodeID) {
+			// O18: group_epoch is the leading key (isBetterGroup delegates to
+			// capsule.BindingKeyBetter), so a higher-term rival wins first.
+			if isBetterGroup(rival, groupRoundTerm, score, offset, m.nodeID) {
 				m.releaseLocalGroupClaim(req.GroupID)
 				m.recordReservation(req, rival.NodeId, rival.GravityScore)
-				m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, "")
+				m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, rival.GroupEpoch, rival.OffsetMicros, "")
 				return
 			}
 		case <-time.After(remaining):
@@ -320,8 +337,8 @@ func (m *Manager) runGroupElection(
 			// Release AFTER the reservation is recorded (see the sibling
 			// Won arm above for the O5 ordering rationale).
 			m.releaseLocalGroupClaim(req.GroupID)
-			m.reportGroup(req, GroupClaimOutcomeEnum.Won(), m.nodeID, score, "")
-			m.reconcileGroupAfterWin(ctx, req, score, offset, claimsCh)
+			m.reportGroup(req, GroupClaimOutcomeEnum.Won(), m.nodeID, score, groupRoundTerm, offset.Microseconds(), "")
+			m.reconcileGroupAfterWin(ctx, req, groupRoundTerm, score, offset, claimsCh)
 			return
 		}
 	}
@@ -352,6 +369,7 @@ func (m *Manager) runGroupElection(
 func (m *Manager) reconcileGroupAfterWin(
 	ctx context.Context,
 	req GroupClaimRequest,
+	roundTerm int64,
 	score float64,
 	offset time.Duration,
 	claimsCh <-chan *electionpb.GroupClaim,
@@ -383,7 +401,7 @@ func (m *Manager) reconcileGroupAfterWin(
 			if !ok {
 				return
 			}
-			if isBetterGroup(rival, score, offset, m.nodeID) {
+			if isBetterGroup(rival, roundTerm, score, offset, m.nodeID) {
 				// Strictly-worse node: un-win. Re-point the reservation to
 				// the winner (single atomic re-record) BEFORE emitting the
 				// yield so the reservation reflects the winner the instant
@@ -394,7 +412,10 @@ func (m *Manager) reconcileGroupAfterWin(
 					zap.String("winner", rival.NodeId),
 					zap.Float64("rival_score", rival.GravityScore),
 					zap.Float64("our_score", score))
-				m.groupSink.EmitGroupYielded(req, rival.NodeId)
+				// O18: carry the winner's frozen tuple so the yielding node's
+				// member-binding mirror stores the identical (epoch, score,
+				// offset), not the yielder's stale key.
+				m.groupSink.EmitGroupYielded(req, rival.NodeId, rival.GravityScore, rival.GroupEpoch, rival.OffsetMicros)
 				return
 			}
 		case <-time.After(remaining):
@@ -418,23 +439,29 @@ func (m *Manager) waitForRemoteGroupVerdict(
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "group election timeout (no claim heard)")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "group election timeout (no claim heard)")
 			return
 		}
 		select {
 		case <-ctx.Done():
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case claim, ok := <-claims:
 			if !ok {
-				m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "claim channel closed")
+				m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "claim channel closed")
 				return
 			}
 			m.recordReservation(req, claim.NodeId, claim.GravityScore)
-			m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), claim.NodeId, claim.GravityScore, "")
+			// O18: mirror the winner's frozen tuple onto the Lost verdict so
+			// the event carries the winner's real term/score/offset (parity
+			// with the single-replica waitForRemoteVerdict). A stale lower-epoch
+			// binding that ever reaches a durable slot is rejected by the
+			// epoch-aware MergeReplica on ingest, so no extra guard is needed
+			// here.
+			m.reportGroup(req, GroupClaimOutcomeEnum.Lost(), claim.NodeId, claim.GravityScore, claim.GroupEpoch, claim.OffsetMicros, "")
 			return
 		case <-time.After(remaining):
-			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, "group election timeout (no claim heard)")
+			m.reportGroup(req, GroupClaimOutcomeEnum.Failed(), "", 0, 0, 0, "group election timeout (no claim heard)")
 			return
 		}
 	}
@@ -455,13 +482,17 @@ func delayFromScore(score float64, maxWait time.Duration) time.Duration {
 }
 
 // isBetterGroup applies the same deterministic tiebreak as isBetter but
-// using the group-claim shape. Higher score wins, then SMALLER offset
+// using the group-claim shape. The O18 group_epoch is the LEADING key:
+// higher group_epoch wins first, then higher score, then SMALLER offset
 // (the group's deterministic priority delay), then lexicographically
-// smaller node ID.
+// smaller node ID. It delegates to capsule.BindingKeyBetter — the SAME
+// canonical comparator the single-replica tiebreak and the ingest/backstop
+// binding merge use — so the group election-time verdict and the member
+// binding resolution can never disagree on who wins.
 //
-// The middle key is the clock-independent offset (O14b), NOT the
-// wall-clock timestamp — identical to isBetter. timestamp_micros is not
-// consulted; it is observability-only.
+// The offset key is the clock-independent priority delay (O14b), NOT the
+// wall-clock timestamp. timestamp_micros is not consulted; it is
+// observability-only.
 //
 // A nil rival is treated as "local is better" (returns false). This
 // guards the receive path: when a group claim listener channel is
@@ -470,38 +501,64 @@ func delayFromScore(score float64, maxWait time.Duration) time.Duration {
 // channel and yields the zero value (nil). Returning false here keeps
 // the round on the local-wins branch rather than dereferencing a nil
 // pointer.
-func isBetterGroup(rival *electionpb.GroupClaim, ourScore float64, ourOffset time.Duration, ourNodeID string) bool {
+func isBetterGroup(rival *electionpb.GroupClaim, ourEpoch int64, ourScore float64, ourOffset time.Duration, ourNodeID string) bool {
 	if rival == nil {
 		return false
 	}
-	if rival.GravityScore != ourScore {
-		return rival.GravityScore > ourScore
+	return capsule.BindingKeyBetter(
+		rival.GroupEpoch, rival.GravityScore, rival.OffsetMicros, rival.NodeId,
+		ourEpoch, ourScore, ourOffset.Microseconds(), ourNodeID,
+	)
+}
+
+// observedGroupEpoch returns the highest election term currently recorded
+// across the group members' replica "0" bindings, or 0 when no member has a
+// bound term yet. It is the group twin of observedEpoch: read once at round
+// start, the round term is observedGroupEpoch+1. Reading the MAX (not any
+// single member) guarantees the new round's term strictly exceeds every
+// member's persisted term, so the winning group's bindings supersede the
+// corpse's on every member slot after a crash/partition heal.
+func observedGroupEpoch(members []*capsule.Capsule) int64 {
+	var maxEpoch int64
+	for _, mc := range members {
+		if mc == nil {
+			continue
+		}
+		for _, r := range mc.Replicas {
+			if r.ReplicaID == "0" && r.Epoch > maxEpoch {
+				maxEpoch = r.Epoch
+			}
+		}
 	}
-	rivalOffset := rival.OffsetMicros
-	ourOffsetMicros := ourOffset.Microseconds()
-	if rivalOffset != ourOffsetMicros {
-		return rivalOffset < ourOffsetMicros
-	}
-	return rival.NodeId < ourNodeID
+	return maxEpoch
 }
 
 // reportGroup finalizes a group election with a verdict, calling the
 // configured GroupClaimSink and logging the outcome.
-func (m *Manager) reportGroup(req GroupClaimRequest, outcome GroupClaimOutcome, winner string, score float64, reason string) {
+//
+// The winner's FROZEN O18 binding key (group epoch + the winning claim's O14
+// score/offset) is threaded through so BOTH the winner (EmitGroupWon → the
+// node-side AssignReplicaWithKey on every member) and every loser/yielder
+// mirror store the IDENTICAL tuple, never a recomputed one. On Won the tuple
+// is (this round's groupRoundTerm, our score, our offset); on Lost it is the
+// winning rival's (group_epoch, score, offset).
+func (m *Manager) reportGroup(req GroupClaimRequest, outcome GroupClaimOutcome, winner string, score float64, epoch int64, offsetMicros int64, reason string) {
 	switch outcome {
 	case GroupClaimOutcomeEnum.Won():
-		m.groupSink.EmitGroupWon(req, winner, score)
+		m.groupSink.EmitGroupWon(req, winner, score, epoch, offsetMicros)
 		m.logger.Info("group election won",
 			zap.String("group", string(req.GroupID)),
 			zap.String("winner", winner),
 			zap.Float64("score", score),
+			zap.Int64("epoch", epoch),
 			zap.Int("members", len(req.MemberIDs)))
 
 	case GroupClaimOutcomeEnum.Lost():
-		m.groupSink.EmitGroupLost(req, winner)
+		m.groupSink.EmitGroupLost(req, winner, score, epoch, offsetMicros)
 		m.logger.Info("group election lost",
 			zap.String("group", string(req.GroupID)),
-			zap.String("winner", winner))
+			zap.String("winner", winner),
+			zap.Int64("winner_epoch", epoch))
 
 	case GroupClaimOutcomeEnum.Failed():
 		m.releaseLocalGroupClaim(req.GroupID)

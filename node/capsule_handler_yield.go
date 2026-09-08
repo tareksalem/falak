@@ -77,9 +77,11 @@ func (h *CapsuleHandler) onElectionYielded(yielded events.ElectionYielded) {
 	}
 
 	// HARD INVARIANT #2: record the REAL winner so NodesRunningCapsule
-	// converges on the winner, not merely losing the local binding.
+	// converges on the winner, not merely losing the local binding. O18:
+	// carry the winner's FROZEN key so a later gossip hop propagates the
+	// winner's real term/score/offset rather than this node's stale key.
 	if yielded.WinnerNodeID != "" {
-		if err := h.manager.AssignReplica(id, replica, yielded.WinnerNodeID); err != nil {
+		if err := h.manager.AssignReplicaWithKey(id, replica, yielded.WinnerNodeID, yielded.WinnerEpoch, yielded.WinnerScore, yielded.WinnerOffsetMicros); err != nil {
 			h.logger.Debug("election yield: record winner binding failed",
 				zap.String("capsule_id", yielded.CapsuleID),
 				zap.String("replica_id", yielded.ReplicaID),
@@ -161,13 +163,19 @@ func (h *CapsuleHandler) onGroupClaimYielded(yielded events.GroupClaimYielded) {
 	// winner. rollbackGroupContainers already downgraded the FSM to
 	// Announced and cleared bindings; now record the winner and move each
 	// member to the Assigned (remote-winner) view. Best-effort per member.
+	// O18: freeze the winner's group binding key (WinnerEpoch + the winning
+	// claim's O14 score/offset) onto every member's replica "0" binding via
+	// AssignReplicaWithKey, so a same-group partition double-win is fenced by
+	// the SAME epoch-aware MergeReplica + ReplicaBindingSuperseded resolution
+	// as any single-replica capsule — no separate group-superseded path.
 	if yielded.WinnerNodeID != "" {
 		for _, sib := range siblings {
-			if err := h.manager.AssignReplica(sib.ID, capsule.ReplicaID("0"), yielded.WinnerNodeID); err != nil {
+			if err := h.manager.AssignReplicaWithKey(sib.ID, capsule.ReplicaID("0"), yielded.WinnerNodeID, yielded.WinnerEpoch, yielded.WinnerScore, yielded.WinnerOffsetMicros); err != nil {
 				h.logger.Debug("group yield: record winner binding failed",
 					zap.String("group_id", yielded.GroupID),
 					zap.String("member", sib.ID.String()),
 					zap.String("winner", yielded.WinnerNodeID),
+					zap.Int64("epoch", yielded.WinnerEpoch),
 					zap.Error(err))
 			}
 			if err := h.manager.SyncStatus(sib.ID, enums.CapsuleStatusEnum.Assigned()); err != nil {

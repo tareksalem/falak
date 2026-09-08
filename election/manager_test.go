@@ -42,7 +42,7 @@ func TestIsBetter_HigherScoreWins(t *testing.T) {
 		TimestampMicros: 999, // ignored
 		NodeId:          "z-later-id",
 	}
-	if !isBetter(rival, ours, "a-local") {
+	if !isBetter(rival, ours, 0, "a-local") {
 		t.Error("rival with higher score should win")
 	}
 }
@@ -58,7 +58,7 @@ func TestIsBetter_LowerScoreLoses(t *testing.T) {
 		TimestampMicros: 1,   // ignored
 		NodeId:          "a-earlier-id",
 	}
-	if isBetter(rival, ours, "z-local") {
+	if isBetter(rival, ours, 0, "z-local") {
 		t.Error("rival with lower score should lose even with smaller offset")
 	}
 }
@@ -74,7 +74,7 @@ func TestIsBetter_SmallerOffsetWinsOnScoreTie(t *testing.T) {
 		TimestampMicros: 999, // LATER timestamp: proves timestamp is ignored
 		NodeId:          "z-later-id",
 	}
-	if !isBetter(rival, ours, "a-local") {
+	if !isBetter(rival, ours, 0, "a-local") {
 		t.Error("rival with smaller offset should win on score tie")
 	}
 }
@@ -90,7 +90,7 @@ func TestIsBetter_SmallerNodeIDWinsOnFullTie(t *testing.T) {
 		TimestampMicros: 100,
 		NodeId:          "a-rival",
 	}
-	if !isBetter(rival, ours, "z-local") {
+	if !isBetter(rival, ours, 0, "z-local") {
 		t.Error("rival with smaller node ID should win on full tie")
 	}
 }
@@ -106,7 +106,7 @@ func TestIsBetter_LargerNodeIDLosesOnFullTie(t *testing.T) {
 		TimestampMicros: 100,
 		NodeId:          "z-rival",
 	}
-	if isBetter(rival, ours, "a-local") {
+	if isBetter(rival, ours, 0, "a-local") {
 		t.Error("rival with larger node ID should lose on full tie")
 	}
 }

@@ -115,12 +115,21 @@ type GroupClaimResult struct {
 type GroupClaimSink interface {
 	// EmitGroupWon is called when the local node was selected to host
 	// every member of the group. nodeID is the local node ID; score
-	// is the combined-fit score the manager computed.
-	EmitGroupWon(req GroupClaimRequest, nodeID string, score float64)
+	// is the combined-fit score the manager computed. groupEpoch and
+	// offsetMicros are the FROZEN O18 binding key (this round's group term
+	// and the winning claim's O14 priority-delay offset); the node bridge
+	// freezes (groupEpoch, score, offsetMicros) onto EVERY member replica
+	// "0" binding via AssignReplicaWithKey so the group's bindings are
+	// comparable across a partition heal.
+	EmitGroupWon(req GroupClaimRequest, nodeID string, score float64, groupEpoch int64, offsetMicros int64)
 
 	// EmitGroupLost is called when another node won the election.
-	// nodeID is the winning node's ID.
-	EmitGroupLost(req GroupClaimRequest, nodeID string)
+	// nodeID is the winning node's ID; winnerScore, winnerEpoch, and
+	// winnerOffsetMicros are the winner's FROZEN O18 binding key, carried
+	// for symmetry so any node that mirrors the winner stores the IDENTICAL
+	// tuple (losers otherwise adopt the same tuple via the epoch-aware
+	// MergeReplica on orbit ingest).
+	EmitGroupLost(req GroupClaimRequest, nodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64)
 
 	// EmitGroupFailed is called when no node could be elected.
 	// reason carries a human-readable explanation.
@@ -132,7 +141,11 @@ type GroupClaimSink interface {
 	// rival that won. The node bridge drives ONLY the container stops +
 	// FSM mirror from this — the manager has already re-pointed the
 	// capacity reservation to the winner, and no re-election is fired.
-	EmitGroupYielded(req GroupClaimRequest, winnerNodeID string)
+	// winnerScore, winnerEpoch, winnerOffsetMicros are the winner's FROZEN
+	// O18 binding key, mirrored onto the yielding node's member bindings via
+	// AssignReplicaWithKey so a later gossip hop carries the winner's real
+	// term, not the yielder's stale key.
+	EmitGroupYielded(req GroupClaimRequest, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64)
 }
 
 // noopGroupSink is the default group sink — silently drops events. The
@@ -140,7 +153,8 @@ type GroupClaimSink interface {
 // crashes when the node bridge has not wired a real sink yet.
 type noopGroupSink struct{}
 
-func (noopGroupSink) EmitGroupWon(GroupClaimRequest, string, float64) {}
-func (noopGroupSink) EmitGroupLost(GroupClaimRequest, string)         {}
-func (noopGroupSink) EmitGroupFailed(GroupClaimRequest, string)       {}
-func (noopGroupSink) EmitGroupYielded(GroupClaimRequest, string)      {}
+func (noopGroupSink) EmitGroupWon(GroupClaimRequest, string, float64, int64, int64)  {}
+func (noopGroupSink) EmitGroupLost(GroupClaimRequest, string, float64, int64, int64) {}
+func (noopGroupSink) EmitGroupFailed(GroupClaimRequest, string)                      {}
+func (noopGroupSink) EmitGroupYielded(GroupClaimRequest, string, float64, int64, int64) {
+}

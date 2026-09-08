@@ -1496,15 +1496,32 @@ func (x *Capsule) GetMomentum() *MomentumState {
 }
 
 type ReplicaState struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ReplicaId     string                 `protobuf:"bytes,1,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Status        string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"` // "electing", "assigned", "running", "stopping"
-	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
-	Ip            string                 `protobuf:"bytes,5,opt,name=ip,proto3" json:"ip,omitempty"`       // resolved container IP (bridge mode); empty for host
-	Ports         []*PortBinding         `protobuf:"bytes,6,rep,name=ports,proto3" json:"ports,omitempty"` // resolved host-port bindings (auto ports are runtime allocations)
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	ReplicaId string                 `protobuf:"bytes,1,opt,name=replica_id,json=replicaId,proto3" json:"replica_id,omitempty"`
+	NodeId    string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	Status    string                 `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"` // "electing", "assigned", "running", "stopping"
+	StartedAt *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	Ip        string                 `protobuf:"bytes,5,opt,name=ip,proto3" json:"ip,omitempty"`       // resolved container IP (bridge mode); empty for host
+	Ports     []*PortBinding         `protobuf:"bytes,6,rep,name=ports,proto3" json:"ports,omitempty"` // resolved host-port bindings (auto ports are runtime allocations)
+	// Partition double-win fencing (O18). These three fields form the
+	// per-(capsule, replica) binding key. The comparator that resolves a
+	// double-win — two nodes committing the same replica slot after a
+	// partition heal — orders bindings by:
+	//  1. Higher epoch wins (monotonic per-replica election term).
+	//  2. Higher claim_score wins.
+	//  3. Smaller claim_offset_micros wins (the O14b priority delay).
+	//  4. Lexicographically smaller node_id wins.
+	//
+	// The (score, offset) pair is FROZEN at bind time (the winning claim's
+	// O14 key) and NEVER recomputed on a mirror, so every node reaches the
+	// same verdict from the gossiped tuple alone. Legacy rows load epoch 0
+	// and are superseded by any real epoch >= 1. epoch is also the future
+	// storage fence token for stateful capsules (reject writes below it).
+	Epoch             int64   `protobuf:"varint,7,opt,name=epoch,proto3" json:"epoch,omitempty"`
+	ClaimScore        float64 `protobuf:"fixed64,8,opt,name=claim_score,json=claimScore,proto3" json:"claim_score,omitempty"`
+	ClaimOffsetMicros int64   `protobuf:"varint,9,opt,name=claim_offset_micros,json=claimOffsetMicros,proto3" json:"claim_offset_micros,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ReplicaState) Reset() {
@@ -1577,6 +1594,27 @@ func (x *ReplicaState) GetPorts() []*PortBinding {
 		return x.Ports
 	}
 	return nil
+}
+
+func (x *ReplicaState) GetEpoch() int64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *ReplicaState) GetClaimScore() float64 {
+	if x != nil {
+		return x.ClaimScore
+	}
+	return 0
+}
+
+func (x *ReplicaState) GetClaimOffsetMicros() int64 {
+	if x != nil {
+		return x.ClaimOffsetMicros
+	}
+	return 0
 }
 
 // PortBinding is a resolved container->host port mapping observed after the
@@ -2103,7 +2141,7 @@ const file_capsule_proto_rawDesc = "" +
 	"created_at\x18\a \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x129\n" +
 	"\n" +
 	"updated_at\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\tupdatedAt\x128\n" +
-	"\bmomentum\x18\t \x01(\v2\x1c.falak.capsule.MomentumStateR\bmomentum\"\xdb\x01\n" +
+	"\bmomentum\x18\t \x01(\v2\x1c.falak.capsule.MomentumStateR\bmomentum\"\xc2\x02\n" +
 	"\fReplicaState\x12\x1d\n" +
 	"\n" +
 	"replica_id\x18\x01 \x01(\tR\treplicaId\x12\x17\n" +
@@ -2112,7 +2150,11 @@ const file_capsule_proto_rawDesc = "" +
 	"\n" +
 	"started_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x12\x0e\n" +
 	"\x02ip\x18\x05 \x01(\tR\x02ip\x120\n" +
-	"\x05ports\x18\x06 \x03(\v2\x1a.falak.capsule.PortBindingR\x05ports\"e\n" +
+	"\x05ports\x18\x06 \x03(\v2\x1a.falak.capsule.PortBindingR\x05ports\x12\x14\n" +
+	"\x05epoch\x18\a \x01(\x03R\x05epoch\x12\x1f\n" +
+	"\vclaim_score\x18\b \x01(\x01R\n" +
+	"claimScore\x12.\n" +
+	"\x13claim_offset_micros\x18\t \x01(\x03R\x11claimOffsetMicros\"e\n" +
 	"\vPortBinding\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12%\n" +
 	"\x0econtainer_port\x18\x02 \x01(\rR\rcontainerPort\x12\x1b\n" +

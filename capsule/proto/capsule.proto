@@ -196,6 +196,23 @@ message ReplicaState {
     google.protobuf.Timestamp started_at = 4;
     string ip = 5;                               // resolved container IP (bridge mode); empty for host
     repeated PortBinding ports = 6;              // resolved host-port bindings (auto ports are runtime allocations)
+
+    // Partition double-win fencing (O18). These three fields form the
+    // per-(capsule, replica) binding key. The comparator that resolves a
+    // double-win — two nodes committing the same replica slot after a
+    // partition heal — orders bindings by:
+    //   1. Higher epoch wins (monotonic per-replica election term).
+    //   2. Higher claim_score wins.
+    //   3. Smaller claim_offset_micros wins (the O14b priority delay).
+    //   4. Lexicographically smaller node_id wins.
+    // The (score, offset) pair is FROZEN at bind time (the winning claim's
+    // O14 key) and NEVER recomputed on a mirror, so every node reaches the
+    // same verdict from the gossiped tuple alone. Legacy rows load epoch 0
+    // and are superseded by any real epoch >= 1. epoch is also the future
+    // storage fence token for stateful capsules (reject writes below it).
+    int64 epoch = 7;
+    double claim_score = 8;
+    int64 claim_offset_micros = 9;
 }
 
 // PortBinding is a resolved container->host port mapping observed after the

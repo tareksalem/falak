@@ -708,10 +708,17 @@ func (b *RuntimeBridge) advanceGroupMembersToAssigned(won events.GroupClaimWon) 
 			b.logger.Debug("group bridge: sync member to Assigned failed",
 				zap.String("capsule_id", mid), zap.Error(err))
 		}
-		if err := mgr.AssignReplica(id, capsule.ReplicaID("0"), won.NodeID); err != nil {
-			b.logger.Debug("group bridge: AssignReplica failed",
+		// O18: freeze the group's binding key (round term + the winning claim's
+		// O14 score/offset) onto every member's replica "0" binding via
+		// AssignReplicaWithKey. Once the members carry a real epoch, the
+		// EXISTING epoch-aware MergeReplica + ReplicaBindingSuperseded
+		// resolution fences group members automatically across a partition
+		// heal — no separate group-superseded path is needed.
+		if err := mgr.AssignReplicaWithKey(id, capsule.ReplicaID("0"), won.NodeID, won.GroupEpoch, won.Score, won.WinnerOffsetMicros); err != nil {
+			b.logger.Debug("group bridge: AssignReplicaWithKey failed",
 				zap.String("capsule_id", mid),
 				zap.String("node_id", won.NodeID),
+				zap.Int64("epoch", won.GroupEpoch),
 				zap.Error(err))
 		}
 	}

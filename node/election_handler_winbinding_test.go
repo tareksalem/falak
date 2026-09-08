@@ -34,7 +34,7 @@ func TestWinElectionWithBinding_RecordsBindingIndependentOfMirror(t *testing.T) 
 	}
 
 	// First replica: legal advance Electing -> Assigned + binding.
-	if err := adapter.WinElectionWithBinding(c.ID, capsule.ReplicaID("0"), "node-a"); err != nil {
+	if err := adapter.WinElectionWithBinding(c.ID, capsule.ReplicaID("0"), "node-a", 1, 80.0, 0); err != nil {
 		t.Fatalf("first WinElectionWithBinding failed: %v", err)
 	}
 	if got, _ := mgr.Status(c.ID); got != enums.CapsuleStatusEnum.Assigned() {
@@ -44,7 +44,7 @@ func TestWinElectionWithBinding_RecordsBindingIndependentOfMirror(t *testing.T) 
 	// Second replica: FSM advance is a redundant no-op (already Assigned), yet
 	// the binding must still be recorded. No mirror subscriber is running, so
 	// this proves the binding is durable independent of handleElectionWon.
-	if err := adapter.WinElectionWithBinding(c.ID, capsule.ReplicaID("1"), "node-b"); err != nil {
+	if err := adapter.WinElectionWithBinding(c.ID, capsule.ReplicaID("1"), "node-b", 1, 80.0, 0); err != nil {
 		t.Fatalf("second WinElectionWithBinding should be nil (redundant advance), got %v", err)
 	}
 	if got, _ := mgr.Status(c.ID); got != enums.CapsuleStatusEnum.Assigned() {
@@ -73,7 +73,7 @@ func TestWinElectionWithBinding_AssignReplicaErrorPropagates(t *testing.T) {
 
 	// The capsule does not exist -> AssignReplica returns "capsule not found".
 	unknown := capsule.NewCapsuleID()
-	if err := adapter.WinElectionWithBinding(unknown, capsule.ReplicaID("0"), "node-a"); err == nil {
+	if err := adapter.WinElectionWithBinding(unknown, capsule.ReplicaID("0"), "node-a", 1, 80.0, 0); err == nil {
 		t.Error("expected AssignReplica error to propagate for unknown capsule, got nil")
 	}
 }

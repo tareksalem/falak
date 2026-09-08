@@ -45,6 +45,7 @@ message Claim {
     double gravity_score = 5;              // 0–100 percentage score
     int64 timestamp_micros = 6;            // Claim creation time, microseconds since epoch (observability only; NOT the tiebreak)
     int64 offset_micros = 7;               // Deterministic priority delay in microseconds; SMALLER wins the tiebreak (O14b)
+    int64 replica_epoch = 8;               // Per-(capsule, replica) election term derived as observedEpoch+1 (O18); HIGHER supersedes across a partition heal, ahead of score
 }
 
 // ElectionFailed is broadcast when any node concludes that no winner
@@ -78,4 +79,5 @@ message GroupClaim {
     int64 timestamp_micros = 5;            // Claim creation time, microseconds since epoch (observability only; NOT the tiebreak)
     repeated string member_ids = 6;        // Group members in topological order
     int64 offset_micros = 7;               // Deterministic priority delay in microseconds; SMALLER wins the tiebreak (O14b)
+    int64 group_epoch = 8;                 // Group election term derived as observedGroupEpoch+1 (O18); HIGHER supersedes across a partition heal, ahead of score. Frozen onto every member replica "0" binding.
 }

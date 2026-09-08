@@ -117,7 +117,7 @@ func countSingleWinners(nodes []nodeView) int {
 			if i == j {
 				continue
 			}
-			if isBetter(claims[j], dec, self.nodeID) {
+			if isBetter(claims[j], dec, 0, self.nodeID) {
 				lost = true
 				break
 			}
@@ -174,7 +174,7 @@ func countGroupWinners(nodes []nodeView) int {
 			if i == j {
 				continue
 			}
-			if isBetterGroup(claims[j], self.score, ourOffset, self.nodeID) {
+			if isBetterGroup(claims[j], 0, self.score, ourOffset, self.nodeID) {
 				lost = true
 				break
 			}
@@ -442,7 +442,7 @@ func TestO14b_TiebreakKeysOffsetNotTimestamp(t *testing.T) {
 	const oursTimestampEarly = int64(1)
 	const rivalTimestampLate = int64(9_999_999)
 
-	if !isBetter(rival, ours, "node-z") {
+	if !isBetter(rival, ours, 0, "node-z") {
 		t.Fatal("equal offset + smaller rival nodeID must win via nodeID; " +
 			"a false result means the tiebreak wrongly consulted timestamp_micros")
 	}
@@ -461,7 +461,7 @@ func TestO14b_TiebreakKeysOffsetNotTimestamp(t *testing.T) {
 		OffsetMicros:    sameOffset.Microseconds(),
 		TimestampMicros: 9_999_999,
 	}
-	if !isBetterGroup(grival, score, sameOffset, "node-z") {
+	if !isBetterGroup(grival, 0, score, sameOffset, "node-z") {
 		t.Fatal("group: equal offset + smaller rival nodeID must win via nodeID; " +
 			"a false result means isBetterGroup wrongly consulted timestamp_micros")
 	}
@@ -478,7 +478,7 @@ func singleWinner(nodes []nodeView) string {
 			if i == j {
 				continue
 			}
-			if isBetter(nodes[j].buildClaim(), dec, self.nodeID) {
+			if isBetter(nodes[j].buildClaim(), dec, 0, self.nodeID) {
 				lost = true
 				break
 			}

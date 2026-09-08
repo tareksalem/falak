@@ -124,7 +124,7 @@ func TestReconcileAfterWin_StrictlyBetterRivalYields(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		mgr.reconcileAfterWin(context.Background(), req, decision, claimsCh)
+		mgr.reconcileAfterWin(context.Background(), req, decision, 0, claimsCh)
 	}()
 
 	select {
@@ -157,7 +157,7 @@ func TestReconcileAfterWin_StrictlyWorseRivalDurableWinner(t *testing.T) {
 	claimsCh <- &electionpb.Claim{NodeId: "node-rival2", GravityScore: 20, TimestampMicros: 50}
 
 	start := time.Now()
-	mgr.reconcileAfterWin(context.Background(), req, decision, claimsCh)
+	mgr.reconcileAfterWin(context.Background(), req, decision, 0, claimsCh)
 	elapsed := time.Since(start)
 
 	if got := sink.yieldedCount(); got != 0 {
@@ -183,7 +183,7 @@ func TestReconcileAfterWin_ContextCancelReturns(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		mgr.reconcileAfterWin(ctx, req, decision, claimsCh)
+		mgr.reconcileAfterWin(ctx, req, decision, 0, claimsCh)
 	}()
 	cancel()
 
@@ -225,14 +225,14 @@ func TestReconcile_ABSymmetry_ExactlyOneYields(t *testing.T) {
 	mgrA.nodeID = "node-a"
 	chA := make(chan *electionpb.Claim, 1)
 	chA <- bClaim
-	mgrA.reconcileAfterWin(context.Background(), reqA, aDecision, chA)
+	mgrA.reconcileAfterWin(context.Background(), reqA, aDecision, 0, chA)
 
 	// B's reconcile fed A's claim.
 	mgrB, sinkB := makeReconcileManager(t, 200*time.Millisecond)
 	mgrB.nodeID = "node-b"
 	chB := make(chan *electionpb.Claim, 1)
 	chB <- aClaim
-	mgrB.reconcileAfterWin(context.Background(), reqB, bDecision, chB)
+	mgrB.reconcileAfterWin(context.Background(), reqB, bDecision, 0, chB)
 
 	// The decisive invariant: A did NOT yield, B DID yield.
 	if sinkA.yieldedCount() != 0 {
@@ -247,8 +247,8 @@ func TestReconcile_ABSymmetry_ExactlyOneYields(t *testing.T) {
 
 	// Confirm the both-yield-impossible property holds via the raw comparator
 	// too: exactly one direction of isBetter is true for distinct claims.
-	aBetterThanB := isBetter(aClaim, bDecision, "node-b")
-	bBetterThanA := isBetter(bClaim, aDecision, "node-a")
+	aBetterThanB := isBetter(aClaim, bDecision, 0, "node-b")
+	bBetterThanA := isBetter(bClaim, aDecision, 0, "node-a")
 	if aBetterThanB == bBetterThanA {
 		t.Fatalf("isBetter is not antisymmetric here: A>B=%v B>A=%v (must differ)",
 			aBetterThanB, bBetterThanA)
@@ -471,8 +471,8 @@ func TestO14c_DelayBeyondReconcileWindow_BothRemainWinners(t *testing.T) {
 	chA := make(chan *electionpb.Claim, 1)
 	chB := make(chan *electionpb.Claim, 1)
 
-	mgrA.reconcileAfterWin(context.Background(), req, aDecision, chA)
-	mgrB.reconcileAfterWin(context.Background(), req, bDecision, chB)
+	mgrA.reconcileAfterWin(context.Background(), req, aDecision, 0, chA)
+	mgrB.reconcileAfterWin(context.Background(), req, bDecision, 0, chB)
 
 	// Both closed their windows without a rival → both remain winners.
 	if sinkA.yieldedCount() != 0 || sinkB.yieldedCount() != 0 {
@@ -527,7 +527,7 @@ func TestReconcileGroupAfterWin_StrictlyBetterRivalYields(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		mgr.reconcileGroupAfterWin(context.Background(), req, 50, offset, claimsCh)
+		mgr.reconcileGroupAfterWin(context.Background(), req, 0, 50, offset, claimsCh)
 	}()
 	select {
 	case <-done:
@@ -570,7 +570,7 @@ func TestReconcileGroupAfterWin_StrictlyWorseRivalDurable(t *testing.T) {
 	// Rival is strictly worse: lower score (offset/timestamp irrelevant).
 	claimsCh <- &electionpb.GroupClaim{GroupId: string(groupID), NodeId: "node-rival", GravityScore: 10, OffsetMicros: 100, TimestampMicros: 500}
 
-	mgr.reconcileGroupAfterWin(context.Background(), req, 90, offset, claimsCh)
+	mgr.reconcileGroupAfterWin(context.Background(), req, 0, 90, offset, claimsCh)
 
 	if got := len(sink.yieldedEvents()); got != 0 {
 		t.Fatalf("strictly-worse rival must not cause a group yield, got %d", got)

@@ -126,6 +126,7 @@ type Claim struct {
 	GravityScore    float64                `protobuf:"fixed64,5,opt,name=gravity_score,json=gravityScore,proto3" json:"gravity_score,omitempty"`         // 0–100 percentage score
 	TimestampMicros int64                  `protobuf:"varint,6,opt,name=timestamp_micros,json=timestampMicros,proto3" json:"timestamp_micros,omitempty"` // Claim creation time, microseconds since epoch (observability only; NOT the tiebreak)
 	OffsetMicros    int64                  `protobuf:"varint,7,opt,name=offset_micros,json=offsetMicros,proto3" json:"offset_micros,omitempty"`          // Deterministic priority delay in microseconds; SMALLER wins the tiebreak (O14b)
+	ReplicaEpoch    int64                  `protobuf:"varint,8,opt,name=replica_epoch,json=replicaEpoch,proto3" json:"replica_epoch,omitempty"`          // Per-(capsule, replica) election term derived as observedEpoch+1 (O18); HIGHER supersedes across a partition heal, ahead of score
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -205,6 +206,13 @@ func (x *Claim) GetTimestampMicros() int64 {
 func (x *Claim) GetOffsetMicros() int64 {
 	if x != nil {
 		return x.OffsetMicros
+	}
+	return 0
+}
+
+func (x *Claim) GetReplicaEpoch() int64 {
+	if x != nil {
+		return x.ReplicaEpoch
 	}
 	return 0
 }
@@ -316,6 +324,7 @@ type GroupClaim struct {
 	TimestampMicros int64                  `protobuf:"varint,5,opt,name=timestamp_micros,json=timestampMicros,proto3" json:"timestamp_micros,omitempty"` // Claim creation time, microseconds since epoch (observability only; NOT the tiebreak)
 	MemberIds       []string               `protobuf:"bytes,6,rep,name=member_ids,json=memberIds,proto3" json:"member_ids,omitempty"`                    // Group members in topological order
 	OffsetMicros    int64                  `protobuf:"varint,7,opt,name=offset_micros,json=offsetMicros,proto3" json:"offset_micros,omitempty"`          // Deterministic priority delay in microseconds; SMALLER wins the tiebreak (O14b)
+	GroupEpoch      int64                  `protobuf:"varint,8,opt,name=group_epoch,json=groupEpoch,proto3" json:"group_epoch,omitempty"`                // Group election term derived as observedGroupEpoch+1 (O18); HIGHER supersedes across a partition heal, ahead of score. Frozen onto every member replica "0" binding.
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -399,6 +408,13 @@ func (x *GroupClaim) GetOffsetMicros() int64 {
 	return 0
 }
 
+func (x *GroupClaim) GetGroupEpoch() int64 {
+	if x != nil {
+		return x.GroupEpoch
+	}
+	return 0
+}
+
 var File_election_proto protoreflect.FileDescriptor
 
 const file_election_proto_rawDesc = "" +
@@ -409,7 +425,7 @@ const file_election_proto_rawDesc = "" +
 	"\apayload\x18\x02 \x01(\fR\apayload\x12\x1b\n" +
 	"\tsender_id\x18\x03 \x01(\tR\bsenderId\x128\n" +
 	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12\x1c\n" +
-	"\tsignature\x18\x05 \x01(\fR\tsignature\"\xf6\x01\n" +
+	"\tsignature\x18\x05 \x01(\fR\tsignature\"\x9b\x02\n" +
 	"\x05Claim\x12\x1d\n" +
 	"\n" +
 	"capsule_id\x18\x01 \x01(\tR\tcapsuleId\x12\x1d\n" +
@@ -419,7 +435,8 @@ const file_election_proto_rawDesc = "" +
 	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12#\n" +
 	"\rgravity_score\x18\x05 \x01(\x01R\fgravityScore\x12)\n" +
 	"\x10timestamp_micros\x18\x06 \x01(\x03R\x0ftimestampMicros\x12#\n" +
-	"\roffset_micros\x18\a \x01(\x03R\foffsetMicros\"\xd1\x01\n" +
+	"\roffset_micros\x18\a \x01(\x03R\foffsetMicros\x12#\n" +
+	"\rreplica_epoch\x18\b \x01(\x03R\freplicaEpoch\"\xd1\x01\n" +
 	"\x0eElectionFailed\x12\x1d\n" +
 	"\n" +
 	"capsule_id\x18\x01 \x01(\tR\tcapsuleId\x12\x1d\n" +
@@ -428,7 +445,7 @@ const file_election_proto_rawDesc = "" +
 	"\fcluster_path\x18\x03 \x01(\tR\vclusterPath\x12\x1b\n" +
 	"\tsender_id\x18\x04 \x01(\tR\bsenderId\x12\x16\n" +
 	"\x06reason\x18\x05 \x01(\tR\x06reason\x12)\n" +
-	"\x10timestamp_micros\x18\x06 \x01(\x03R\x0ftimestampMicros\"\xf7\x01\n" +
+	"\x10timestamp_micros\x18\x06 \x01(\x03R\x0ftimestampMicros\"\x98\x02\n" +
 	"\n" +
 	"GroupClaim\x12\x19\n" +
 	"\bgroup_id\x18\x01 \x01(\tR\agroupId\x12!\n" +
@@ -438,7 +455,9 @@ const file_election_proto_rawDesc = "" +
 	"\x10timestamp_micros\x18\x05 \x01(\x03R\x0ftimestampMicros\x12\x1d\n" +
 	"\n" +
 	"member_ids\x18\x06 \x03(\tR\tmemberIds\x12#\n" +
-	"\roffset_micros\x18\a \x01(\x03R\foffsetMicrosB7Z5github.com/tareksalem/falak/election/proto/electionpbb\x06proto3"
+	"\roffset_micros\x18\a \x01(\x03R\foffsetMicros\x12\x1f\n" +
+	"\vgroup_epoch\x18\b \x01(\x03R\n" +
+	"groupEpochB7Z5github.com/tareksalem/falak/election/proto/electionpbb\x06proto3"
 
 var (
 	file_election_proto_rawDescOnce sync.Once

@@ -119,7 +119,7 @@ func (l *recordingLifecycle) ElectionTimeout(capsule.CapsuleID) error {
 	return nil
 }
 
-func (l *recordingLifecycle) WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string) error {
+func (l *recordingLifecycle) WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string, _ int64, _ float64, _ int64) error {
 	// FSM transition (Electing → Assigned), then the durable binding —
 	// same order as the real adapter.
 	l.mu.Lock()
@@ -145,14 +145,14 @@ type recordingSink struct {
 	yieldWinners  []string
 }
 
-func (s *recordingSink) EmitWon(req Request, _ string, _ float64) {
+func (s *recordingSink) EmitWon(req Request, _ string, _ float64, _ int64, _ int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.won++
 	s.wonReplicas = append(s.wonReplicas, req.ReplicaID)
 }
 
-func (s *recordingSink) EmitLost(Request, string) {
+func (s *recordingSink) EmitLost(Request, string, float64, int64, int64) {
 	s.mu.Lock()
 	s.lost++
 	s.mu.Unlock()
@@ -164,7 +164,7 @@ func (s *recordingSink) EmitFailed(Request, string) {
 	s.mu.Unlock()
 }
 
-func (s *recordingSink) EmitYielded(_ Request, winnerNodeID string) {
+func (s *recordingSink) EmitYielded(_ Request, winnerNodeID string, _ float64, _ int64, _ int64) {
 	s.mu.Lock()
 	s.yielded++
 	s.yieldWinners = append(s.yieldWinners, winnerNodeID)
@@ -316,7 +316,7 @@ func TestReport_WonReleasesLocalClaimSlot(t *testing.T) {
 		t.Fatal("precondition: slot should be held before report")
 	}
 
-	mgr.report(req, OutcomeEnum.Won(), "node-x", 87.5, "")
+	mgr.report(req, OutcomeEnum.Won(), "node-x", 87.5, 0, 0, "")
 
 	if mgr.hasLocalClaim(c.ID) {
 		t.Fatal("report(Won) must release the local claim slot (O4)")

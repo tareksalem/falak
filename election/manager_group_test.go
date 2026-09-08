@@ -29,22 +29,24 @@ type fakeGroupSink struct {
 }
 
 type fakeGroupEvent struct {
-	GroupID capsule.CapsuleID
-	NodeID  string
-	Score   float64
-	Reason  string
+	GroupID      capsule.CapsuleID
+	NodeID       string
+	Score        float64
+	Epoch        int64
+	OffsetMicros int64
+	Reason       string
 }
 
-func (s *fakeGroupSink) EmitGroupWon(req GroupClaimRequest, nodeID string, score float64) {
+func (s *fakeGroupSink) EmitGroupWon(req GroupClaimRequest, nodeID string, score float64, groupEpoch int64, offsetMicros int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.won = append(s.won, fakeGroupEvent{GroupID: req.GroupID, NodeID: nodeID, Score: score})
+	s.won = append(s.won, fakeGroupEvent{GroupID: req.GroupID, NodeID: nodeID, Score: score, Epoch: groupEpoch, OffsetMicros: offsetMicros})
 }
 
-func (s *fakeGroupSink) EmitGroupLost(req GroupClaimRequest, nodeID string) {
+func (s *fakeGroupSink) EmitGroupLost(req GroupClaimRequest, nodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lost = append(s.lost, fakeGroupEvent{GroupID: req.GroupID, NodeID: nodeID})
+	s.lost = append(s.lost, fakeGroupEvent{GroupID: req.GroupID, NodeID: nodeID, Score: winnerScore, Epoch: winnerEpoch, OffsetMicros: winnerOffsetMicros})
 }
 
 func (s *fakeGroupSink) EmitGroupFailed(req GroupClaimRequest, reason string) {
@@ -53,10 +55,10 @@ func (s *fakeGroupSink) EmitGroupFailed(req GroupClaimRequest, reason string) {
 	s.failed = append(s.failed, fakeGroupEvent{GroupID: req.GroupID, Reason: reason})
 }
 
-func (s *fakeGroupSink) EmitGroupYielded(req GroupClaimRequest, winnerNodeID string) {
+func (s *fakeGroupSink) EmitGroupYielded(req GroupClaimRequest, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.yielded = append(s.yielded, fakeGroupEvent{GroupID: req.GroupID, NodeID: winnerNodeID})
+	s.yielded = append(s.yielded, fakeGroupEvent{GroupID: req.GroupID, NodeID: winnerNodeID, Score: winnerScore, Epoch: winnerEpoch, OffsetMicros: winnerOffsetMicros})
 }
 
 func (s *fakeGroupSink) snapshot() (won, lost, failed []fakeGroupEvent) {
@@ -112,7 +114,7 @@ type fakeLifecycle struct{}
 func (fakeLifecycle) StartElection(capsule.CapsuleID) error   { return nil }
 func (fakeLifecycle) WinElection(capsule.CapsuleID) error     { return nil }
 func (fakeLifecycle) ElectionTimeout(capsule.CapsuleID) error { return nil }
-func (fakeLifecycle) WinElectionWithBinding(capsule.CapsuleID, capsule.ReplicaID, string) error {
+func (fakeLifecycle) WinElectionWithBinding(capsule.CapsuleID, capsule.ReplicaID, string, int64, float64, int64) error {
 	return nil
 }
 
@@ -453,7 +455,7 @@ func TestGroupElection_ReservationTimeout(t *testing.T) {
 // dereferencing the rival. The expected behaviour is "local is at least
 // as good" — return false so the round stays on the local-wins path.
 func TestIsBetterGroup_NilRival(t *testing.T) {
-	if isBetterGroup(nil, 50.0, 100*time.Microsecond, "node-a") {
+	if isBetterGroup(nil, 0, 50.0, 100*time.Microsecond, "node-a") {
 		t.Fatalf("isBetterGroup(nil, ...) returned true; want false")
 	}
 }
@@ -471,7 +473,7 @@ func TestIsBetterGroup_SmallerOffsetWinsOnScoreTie(t *testing.T) {
 		OffsetMicros:    100,  // smaller offset → rival wins on score tie
 		TimestampMicros: 9999, // later timestamp → proves timestamp ignored
 	}
-	if !isBetterGroup(rival, score, ourOffset, "node-a") {
+	if !isBetterGroup(rival, 0, score, ourOffset, "node-a") {
 		t.Fatal("group: rival with smaller offset must win on score tie (offset is the O14b key)")
 	}
 
@@ -479,7 +481,7 @@ func TestIsBetterGroup_SmallerOffsetWinsOnScoreTie(t *testing.T) {
 	worse := &electionpb.GroupClaim{
 		NodeId: "node-a", GravityScore: score, OffsetMicros: 300, TimestampMicros: 1,
 	}
-	if isBetterGroup(worse, score, 100*time.Microsecond, "node-z") {
+	if isBetterGroup(worse, 0, score, 100*time.Microsecond, "node-z") {
 		t.Fatal("group: rival with larger offset must lose on score tie even with an earlier timestamp")
 	}
 }
@@ -519,7 +521,7 @@ func TestGroupListener_ReplaceConcurrentReceive_NoPanic(t *testing.T) {
 			}
 			// Defense-in-depth: pass the (possibly nil) claim through
 			// isBetterGroup the same way runGroupElection does.
-			_ = isBetterGroup(rival, 50.0, 100*time.Microsecond, nodeID)
+			_ = isBetterGroup(rival, 0, 50.0, 100*time.Microsecond, nodeID)
 		}
 	}()
 

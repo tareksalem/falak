@@ -499,6 +499,12 @@ func replicaStatesToProto(replicas []capsule.ReplicaState) []*capsulePb.ReplicaS
 			StartedAt: timestamppb.New(r.StartedAt),
 			Ip:        r.IP,
 			Ports:     portBindingsToProto(r.Ports),
+			// O18 binding key — the frozen (epoch, score, offset) tuple must
+			// ride inside the gossiped ReplicaState so every node resolves a
+			// double-win from the wire alone, never recomputing.
+			Epoch:             r.Epoch,
+			ClaimScore:        r.ClaimScore,
+			ClaimOffsetMicros: r.ClaimOffsetMicros,
 		})
 	}
 	return result

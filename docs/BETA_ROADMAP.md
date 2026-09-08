@@ -53,11 +53,13 @@ _Goal: no known incorrectness in the single-cluster happy path + this session's 
 _Goal: safe under partitions and honest placement. Architecture: per-replica binding is
 the source of truth (`ReplicaState`); make it authoritative and fair._
 
-- ⬜ **O18 double-win / partition-heal.** Add a monotonic **generation/epoch** to each
-  replica binding; on membership heal run a reconcile pass that detects
-  `count(bound) > desired` for a replica id and yields the lower-epoch holder (reuse the
-  O14c yield machinery: stop via the O2 ignore-set, re-point binding). Filed in
-  `multireplica-fsm-rollup.md` (out-of-scope there) → needs its own plan `o18-binding-epoch.md`.
+- 🔄 **O18 double-win / partition-heal** — binding epoch. Monotonic per-(capsule,replica)
+  epoch leads the binding comparator; frozen at win, mirrored identically, detected via
+  epoch-aware `MergeReplica`, resolved via the O14c yield (loser stops through the O2
+  ignore-set). Group-claim epoch fast-follow landed too. **DONE + code-review-hardened**
+  (6 findings resolved), unit-tested. ⬜ Remaining: the `node/sync` periodic reconcile
+  **backstop** (for the rare no-fresh-gossip heal) + its heal-storm batching. Plan:
+  `o18-binding-epoch.md`.
 - ✅ **Reservation-aware gravity** (commit a579d82). `node/reservation.Tracker` reserves the
   capsule's requested CPU/mem on local ElectionWon, releases on Running (double-count guard)
   + terminal outcomes, TTL backstop; provider subtracts live reservations from free headroom

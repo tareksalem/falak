@@ -57,8 +57,10 @@ func (a *electionLifecycleAdapter) WinElection(id capsule.CapsuleID) error {
 // O18 (out of scope): a double-win / partition-heal where two nodes commit the
 // same replicaID is invisible to both this FSM advance and last-writer-wins
 // AssignReplica. See .claude/plans/multireplica-fsm-rollup.md.
-func (a *electionLifecycleAdapter) WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string) error {
-	if err := a.manager.AssignReplica(id, replicaID, nodeID); err != nil {
+func (a *electionLifecycleAdapter) WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string, epoch int64, claimScore float64, claimOffsetMicros int64) error {
+	// O18: freeze the round term + winning claim's O14 key onto the durable
+	// binding so the slot is comparable across a partition heal.
+	if err := a.manager.AssignReplicaWithKey(id, replicaID, nodeID, epoch, claimScore, claimOffsetMicros); err != nil {
 		return err
 	}
 	if err := a.manager.WinElection(id); err != nil && a.logger != nil {
@@ -197,24 +199,29 @@ type electionEventSink struct {
 	logger *zap.Logger
 }
 
-func (s *electionEventSink) EmitWon(req election.Request, winnerNodeID string, score float64) {
+func (s *electionEventSink) EmitWon(req election.Request, winnerNodeID string, score float64, epoch int64, claimOffsetMicros int64) {
 	s.bus.Publish(events.ElectionWon{
-		BaseEvent:   events.NewBaseEvent(),
-		CapsuleID:   string(req.CapsuleID),
-		ReplicaID:   req.ReplicaID,
-		ClusterPath: req.ClusterPath,
-		Score:       score,
-		NodeID:      winnerNodeID,
+		BaseEvent:         events.NewBaseEvent(),
+		CapsuleID:         string(req.CapsuleID),
+		ReplicaID:         req.ReplicaID,
+		ClusterPath:       req.ClusterPath,
+		Score:             score,
+		NodeID:            winnerNodeID,
+		ReplicaEpoch:      epoch,
+		ClaimOffsetMicros: claimOffsetMicros,
 	})
 }
 
-func (s *electionEventSink) EmitLost(req election.Request, winnerNodeID string) {
+func (s *electionEventSink) EmitLost(req election.Request, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	s.bus.Publish(events.ElectionLost{
-		BaseEvent:    events.NewBaseEvent(),
-		CapsuleID:    string(req.CapsuleID),
-		ReplicaID:    req.ReplicaID,
-		ClusterPath:  req.ClusterPath,
-		WinnerNodeID: winnerNodeID,
+		BaseEvent:          events.NewBaseEvent(),
+		CapsuleID:          string(req.CapsuleID),
+		ReplicaID:          req.ReplicaID,
+		ClusterPath:        req.ClusterPath,
+		WinnerNodeID:       winnerNodeID,
+		WinnerScore:        winnerScore,
+		WinnerEpoch:        winnerEpoch,
+		WinnerOffsetMicros: winnerOffsetMicros,
 	})
 }
 
@@ -231,13 +238,16 @@ func (s *electionEventSink) EmitFailed(req election.Request, reason string) {
 // EmitYielded publishes an ElectionYielded event (O14c). The RuntimeBridge
 // stops the briefly-run container through the O2 ignore-set and the
 // CapsuleHandler re-points the replica binding to the winner.
-func (s *electionEventSink) EmitYielded(req election.Request, winnerNodeID string) {
+func (s *electionEventSink) EmitYielded(req election.Request, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	s.bus.Publish(events.ElectionYielded{
-		BaseEvent:    events.NewBaseEvent(),
-		CapsuleID:    string(req.CapsuleID),
-		ReplicaID:    req.ReplicaID,
-		ClusterPath:  req.ClusterPath,
-		WinnerNodeID: winnerNodeID,
+		BaseEvent:          events.NewBaseEvent(),
+		CapsuleID:          string(req.CapsuleID),
+		ReplicaID:          req.ReplicaID,
+		ClusterPath:        req.ClusterPath,
+		WinnerNodeID:       winnerNodeID,
+		WinnerScore:        winnerScore,
+		WinnerEpoch:        winnerEpoch,
+		WinnerOffsetMicros: winnerOffsetMicros,
 	})
 }
 
@@ -251,29 +261,37 @@ type groupClaimSinkAdapter struct {
 	logger *zap.Logger
 }
 
-// EmitGroupWon publishes a GroupClaimWon event on the node bus.
-func (s *groupClaimSinkAdapter) EmitGroupWon(req election.GroupClaimRequest, nodeID string, score float64) {
+// EmitGroupWon publishes a GroupClaimWon event on the node bus. groupEpoch and
+// offsetMicros are the FROZEN O18 group binding key; the runtime bridge freezes
+// (groupEpoch, score, offsetMicros) onto every member replica "0" binding.
+func (s *groupClaimSinkAdapter) EmitGroupWon(req election.GroupClaimRequest, nodeID string, score float64, groupEpoch int64, offsetMicros int64) {
 	memberIDs := make([]string, 0, len(req.MemberIDs))
 	for _, m := range req.MemberIDs {
 		memberIDs = append(memberIDs, string(m))
 	}
 	s.bus.Publish(events.GroupClaimWon{
-		BaseEvent:   events.NewBaseEvent(),
-		GroupID:     string(req.GroupID),
-		ClusterPath: req.ClusterPath,
-		MemberIDs:   memberIDs,
-		NodeID:      nodeID,
-		Score:       score,
+		BaseEvent:          events.NewBaseEvent(),
+		GroupID:            string(req.GroupID),
+		ClusterPath:        req.ClusterPath,
+		MemberIDs:          memberIDs,
+		NodeID:             nodeID,
+		Score:              score,
+		GroupEpoch:         groupEpoch,
+		WinnerOffsetMicros: offsetMicros,
 	})
 }
 
-// EmitGroupLost publishes a GroupClaimLost event on the node bus.
-func (s *groupClaimSinkAdapter) EmitGroupLost(req election.GroupClaimRequest, nodeID string) {
+// EmitGroupLost publishes a GroupClaimLost event on the node bus, carrying the
+// winner's FROZEN O18 group binding key for symmetry.
+func (s *groupClaimSinkAdapter) EmitGroupLost(req election.GroupClaimRequest, nodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	s.bus.Publish(events.GroupClaimLost{
-		BaseEvent:    events.NewBaseEvent(),
-		GroupID:      string(req.GroupID),
-		ClusterPath:  req.ClusterPath,
-		WinnerNodeID: nodeID,
+		BaseEvent:          events.NewBaseEvent(),
+		GroupID:            string(req.GroupID),
+		ClusterPath:        req.ClusterPath,
+		WinnerNodeID:       nodeID,
+		WinnerScore:        winnerScore,
+		WinnerEpoch:        winnerEpoch,
+		WinnerOffsetMicros: winnerOffsetMicros,
 	})
 }
 
@@ -292,17 +310,20 @@ func (s *groupClaimSinkAdapter) EmitGroupFailed(req election.GroupClaimRequest, 
 // (through the O2 ignore-set) and mirrors the winner as remote. The
 // manager has already re-pointed the capacity reservation to the winner;
 // this event drives no re-election.
-func (s *groupClaimSinkAdapter) EmitGroupYielded(req election.GroupClaimRequest, winnerNodeID string) {
+func (s *groupClaimSinkAdapter) EmitGroupYielded(req election.GroupClaimRequest, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64) {
 	memberIDs := make([]string, 0, len(req.MemberIDs))
 	for _, mid := range req.MemberIDs {
 		memberIDs = append(memberIDs, string(mid))
 	}
 	s.bus.Publish(events.GroupClaimYielded{
-		BaseEvent:    events.NewBaseEvent(),
-		GroupID:      string(req.GroupID),
-		ClusterPath:  req.ClusterPath,
-		MemberIDs:    memberIDs,
-		WinnerNodeID: winnerNodeID,
+		BaseEvent:          events.NewBaseEvent(),
+		GroupID:            string(req.GroupID),
+		ClusterPath:        req.ClusterPath,
+		MemberIDs:          memberIDs,
+		WinnerNodeID:       winnerNodeID,
+		WinnerScore:        winnerScore,
+		WinnerEpoch:        winnerEpoch,
+		WinnerOffsetMicros: winnerOffsetMicros,
 	})
 }
 

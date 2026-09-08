@@ -218,6 +218,76 @@ type ReplicaState struct {
 	// their concrete allocation here; a still-unbound auto port is recorded
 	// with HostPort 0.
 	Ports []PortBinding
+
+	// Epoch is the per-(capsule, replica) election term for this binding
+	// (O18). It is derived at round start as observedEpoch+1 and increases
+	// monotonically per replica slot: first placement is 1, a crash
+	// re-election T becomes T+1. Higher epoch supersedes lower — this is the
+	// leading key of the binding comparator, ahead of ClaimScore, so a live
+	// replacement (higher epoch, possibly lower score) always beats a dead
+	// node's persisted binding (lower epoch, higher score). Legacy rows load
+	// Epoch 0 and are superseded by any real epoch >= 1.
+	Epoch int64
+
+	// ClaimScore and ClaimOffsetMicros are the winning claim's O14/O14b
+	// tiebreak key, FROZEN at bind time and NEVER recomputed on a mirror.
+	// They break ties WITHIN an epoch (a partition double-win where both
+	// sides seeded from the same last-common epoch): higher ClaimScore wins,
+	// then smaller ClaimOffsetMicros, then smaller NodeID. Because the tuple
+	// rides inside the gossiped ReplicaState and is never recomputed, every
+	// node reaches the identical verdict with no round-trip.
+	ClaimScore        float64
+	ClaimOffsetMicros int64
+}
+
+// Supersedes reports whether this replica binding strictly beats other under
+// the O18 partition double-win total order:
+//
+//	1. Higher Epoch wins.
+//	2. Higher ClaimScore wins.
+//	3. Smaller ClaimOffsetMicros wins.
+//	4. Lexicographically smaller NodeID wins.
+//
+// It is a strict, antisymmetric total order over distinct NodeIDs: for two
+// bindings naming different nodes, exactly one Supersedes the other, so a
+// double-win can never resolve to both-yield or neither-yield. A binding does
+// NOT supersede one that names the same NodeID (same holder, not a conflict) —
+// Supersedes returns false in that case, which the merge path treats as an
+// idempotent refresh rather than a supersession.
+func (r ReplicaState) Supersedes(other ReplicaState) bool {
+	if r.NodeID == other.NodeID {
+		return false
+	}
+	return BindingKeyBetter(
+		r.Epoch, r.ClaimScore, r.ClaimOffsetMicros, r.NodeID,
+		other.Epoch, other.ClaimScore, other.ClaimOffsetMicros, other.NodeID,
+	)
+}
+
+// BindingKeyBetter reports whether binding key A strictly precedes binding
+// key B under the O18 total order (Epoch > , then ClaimScore > , then
+// ClaimOffsetMicros < , then NodeID < ). It is the single canonical
+// comparator shared across module boundaries: capsule.ReplicaState.Supersedes
+// (merge + backstop detection) and the election manager's per-round tiebreak
+// (isBetter, which prepends the round epoch) both delegate here so primary
+// detection and the periodic reconcile backstop can never disagree.
+//
+// Callers that compare two DISTINCT holders should ensure aNode != bNode; when
+// the node IDs are equal this returns false (same holder is never "better").
+func BindingKeyBetter(
+	aEpoch int64, aScore float64, aOffset int64, aNode string,
+	bEpoch int64, bScore float64, bOffset int64, bNode string,
+) bool {
+	if aEpoch != bEpoch {
+		return aEpoch > bEpoch
+	}
+	if aScore != bScore {
+		return aScore > bScore
+	}
+	if aOffset != bOffset {
+		return aOffset < bOffset
+	}
+	return aNode < bNode
 }
 
 // CapsuleSpec is the user-provided specification for a capsule.

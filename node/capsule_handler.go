@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -674,7 +675,10 @@ func (h *CapsuleHandler) handleElectionWon(ctx context.Context) {
 			}
 			id := capsule.CapsuleID(won.CapsuleID)
 			replica := capsule.ReplicaID(won.ReplicaID)
-			if err := h.manager.AssignReplica(id, replica, won.NodeID); err != nil {
+			// O18: mirror the FROZEN binding key (this is an idempotent
+			// backstop to WinElectionWithBinding, which already froze it; both
+			// write the identical tuple).
+			if err := h.manager.AssignReplicaWithKey(id, replica, won.NodeID, won.ReplicaEpoch, won.Score, won.ClaimOffsetMicros); err != nil {
 				h.logger.Warn("assign replica after election won failed",
 					zap.String("capsule_id", won.CapsuleID),
 					zap.String("replica_id", won.ReplicaID),
@@ -718,9 +722,11 @@ func (h *CapsuleHandler) handleElectionLost(ctx context.Context) {
 					zap.Error(err))
 			}
 			// Record the remote winner's replica assignment so this
-			// node can detect future orphaning if the winner fails.
+			// node can detect future orphaning if the winner fails. O18:
+			// store the winner's FROZEN key (identical tuple on every node)
+			// so the double-win comparator resolves the slot deterministically.
 			if lost.WinnerNodeID != "" {
-				if err := h.manager.AssignReplica(id, capsule.ReplicaID(lost.ReplicaID), lost.WinnerNodeID); err != nil {
+				if err := h.manager.AssignReplicaWithKey(id, capsule.ReplicaID(lost.ReplicaID), lost.WinnerNodeID, lost.WinnerEpoch, lost.WinnerScore, lost.WinnerOffsetMicros); err != nil {
 					h.logger.Debug("assign replica after election lost failed",
 						zap.String("capsule_id", lost.CapsuleID),
 						zap.String("replica_id", lost.ReplicaID),
@@ -2154,6 +2160,41 @@ func (h *CapsuleHandler) onManagerEvent(event capsule.ManagerEvent) {
 			CapsuleID: event.CapsuleID.String(),
 		})
 
+	case capsule.EventReplicaBindingSuperseded:
+		// O18: the epoch-aware ingest merge (MergeReplica) determined that a
+		// replica slot's binding was superseded by a strictly-better one
+		// naming a DIFFERENT node — the partition double-win case. MergeReplica
+		// has ALREADY re-pointed the local store binding to the winner. Here we
+		// (1) bridge the event to the node bus for observability/other
+		// subscribers, and (2) if THIS node is NOT the winner, tear down the
+		// loser's briefly-run local container through the O2 ignore-set so it
+		// does not self-trigger crash recovery / re-election. The event fires
+		// on BOTH the winner-detecting and loser-detecting nodes, so the
+		// winner-check is what makes exactly one side stop; both partitioned
+		// holders converge with no round-trip because the verdict is a pure
+		// function of the frozen binding tuples.
+		if event.Meta == nil || event.Capsule == nil {
+			break
+		}
+		replicaID := event.Meta[capsule.MetaSupersededReplicaID]
+		winnerNode := event.Meta[capsule.MetaSupersededWinnerNodeID]
+		epoch, _ := strconv.ParseInt(event.Meta[capsule.MetaSupersededWinnerEpoch], 10, 64)
+		score, _ := strconv.ParseFloat(event.Meta[capsule.MetaSupersededWinnerScore], 64)
+		offset, _ := strconv.ParseInt(event.Meta[capsule.MetaSupersededWinnerOffset], 10, 64)
+		h.eventBus.Publish(events.ReplicaBindingSuperseded{
+			BaseEvent:          events.NewBaseEvent(),
+			CapsuleID:          event.CapsuleID.String(),
+			ReplicaID:          replicaID,
+			ClusterPath:        event.Capsule.ClusterID,
+			WinnerNodeID:       winnerNode,
+			WinnerEpoch:        epoch,
+			WinnerScore:        score,
+			WinnerOffsetMicros: offset,
+		})
+		if winnerNode != h.nodeID {
+			h.stopSupersededReplica(event.CapsuleID, replicaID, winnerNode)
+		}
+
 	case capsule.EventCapsuleGroupReleased:
 		// A member was detached from its group as part of a non-cascade
 		// group delete. Bridge to the node bus so downstream subscribers
@@ -2191,6 +2232,40 @@ func (h *CapsuleHandler) onManagerEvent(event capsule.ManagerEvent) {
 // another node, or never started locally) makes StopContainer return an
 // error, which is logged at Warn and tolerated — deletion always
 // completes even when the stop fails.
+// stopSupersededReplica tears down the local container for a replica whose
+// binding lost an O18 supersession verdict (this node is not the winner). The
+// stop routes through runtimeRollback.StopContainer — the O2 ignore-set path —
+// so the intentional teardown does NOT self-trigger crash recovery /
+// re-election (CapsuleExecutionFailed). Idempotent: if no local container
+// exists (never started here, or already gone) StopContainer's error is
+// tolerated at Debug. The store binding was already re-pointed to the winner by
+// MergeReplica, so this only reconciles the running container.
+func (h *CapsuleHandler) stopSupersededReplica(id capsule.CapsuleID, replicaID, winnerNode string) {
+	h.mu.RLock()
+	rollback := h.runtimeRollback
+	grace := h.deleteStopGrace
+	h.mu.RUnlock()
+
+	if rollback == nil {
+		return
+	}
+	if grace <= 0 {
+		grace = defaultDeleteStopGrace
+	}
+	if err := rollback.StopContainer(id.String(), replicaID, grace); err != nil {
+		h.logger.Debug("O18: stop of superseded replica returned error (often expected: container not local / already gone)",
+			zap.String("capsule", id.String()),
+			zap.String("replica", replicaID),
+			zap.String("winner", winnerNode),
+			zap.Error(err))
+		return
+	}
+	h.logger.Info("O18: stopped superseded local replica (lost partition double-win)",
+		zap.String("capsule", id.String()),
+		zap.String("replica", replicaID),
+		zap.String("winner", winnerNode))
+}
+
 func (h *CapsuleHandler) stopLocalReplicas(c *capsule.Capsule) {
 	if c == nil {
 		return
@@ -2401,6 +2476,19 @@ func (h *CapsuleHandler) onOrbitMessage(ctx context.Context, clusterPath, orbitN
 				zap.String("capsule_id", update.CapsuleId),
 				zap.Error(err))
 		}
+		// O18: the status path previously DROPPED update.Replicas, so
+		// per-replica bindings never propagated here — a double-win could go
+		// undetected on this seam. Reconcile every gossiped replica through the
+		// epoch-aware merge so a superseding binding is adopted (and a stale one
+		// rejected), and a supersession fires its resolution event.
+		for _, pr := range update.Replicas {
+			if _, err := h.manager.MergeReplica(id, protoToReplicaState(pr)); err != nil {
+				h.logger.Debug("failed to merge replica from status update",
+					zap.String("capsule_id", update.CapsuleId),
+					zap.String("replica_id", pr.ReplicaId),
+					zap.Error(err))
+			}
+		}
 
 	case "withdrawal":
 		withdrawal, ok := payload.(*capsulePb.CapsuleWithdrawal)
@@ -2504,20 +2592,31 @@ func protoToCapsule(pb *capsulePb.Capsule) *capsule.Capsule {
 	}
 
 	for _, r := range pb.Replicas {
-		rs := capsule.ReplicaState{
-			ReplicaID: capsule.ReplicaID(r.ReplicaId),
-			NodeID:    r.NodeId,
-			Status:    enums.CapsuleStatus(r.Status),
-			IP:        r.Ip,
-			Ports:     portBindingsFromProto(r.Ports),
-		}
-		if r.StartedAt != nil {
-			rs.StartedAt = r.StartedAt.AsTime()
-		}
-		c.Replicas = append(c.Replicas, rs)
+		c.Replicas = append(c.Replicas, protoToReplicaState(r))
 	}
 
 	return c
+}
+
+// protoToReplicaState reconstructs a capsule.ReplicaState from its wire form,
+// carrying the O18 frozen binding key (epoch + the winning claim's O14
+// score/offset). Both the announcement ingest (protoToCapsule) and the status
+// ingest path use it so the double-win tuple survives every gossip hop.
+func protoToReplicaState(r *capsulePb.ReplicaState) capsule.ReplicaState {
+	rs := capsule.ReplicaState{
+		ReplicaID:         capsule.ReplicaID(r.ReplicaId),
+		NodeID:            r.NodeId,
+		Status:            enums.CapsuleStatus(r.Status),
+		IP:                r.Ip,
+		Ports:             portBindingsFromProto(r.Ports),
+		Epoch:             r.Epoch,
+		ClaimScore:        r.ClaimScore,
+		ClaimOffsetMicros: r.ClaimOffsetMicros,
+	}
+	if r.StartedAt != nil {
+		rs.StartedAt = r.StartedAt.AsTime()
+	}
+	return rs
 }
 
 // portBindingsFromProto reconstructs resolved per-replica host-port bindings

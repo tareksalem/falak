@@ -676,6 +676,14 @@ type ElectionWon struct {
 	ClusterPath string
 	Score       float64 // gravity score that won the election (0–100)
 	NodeID      string  // local node ID, for symmetry with the other variants
+
+	// ReplicaEpoch and ClaimOffsetMicros are the FROZEN O18 binding key: the
+	// round term this win bid for the slot and the winning claim's O14b
+	// priority-delay offset. The node bridge freezes (ReplicaEpoch, Score,
+	// ClaimOffsetMicros) onto the durable binding via AssignReplicaWithKey so
+	// the slot is comparable across a partition heal.
+	ReplicaEpoch      int64
+	ClaimOffsetMicros int64
 }
 
 func (e ElectionWon) EventType() string { return TypeElectionWon }
@@ -688,6 +696,14 @@ type ElectionLost struct {
 	ReplicaID    string
 	ClusterPath  string
 	WinnerNodeID string
+
+	// WinnerScore, WinnerEpoch, WinnerOffsetMicros carry the winner's FROZEN
+	// O18 binding key so the loser mirrors the IDENTICAL tuple onto its local
+	// binding (AssignReplicaWithKey), never a recomputed one. Without the same
+	// tuple on every node the double-win comparator could disagree.
+	WinnerScore        float64
+	WinnerEpoch        int64
+	WinnerOffsetMicros int64
 }
 
 func (e ElectionLost) EventType() string { return TypeElectionLost }
@@ -728,10 +744,55 @@ type ElectionYielded struct {
 	ReplicaID    string
 	ClusterPath  string
 	WinnerNodeID string
+
+	// Winner's FROZEN O18 binding key, mirrored onto the loser's binding via
+	// AssignReplicaWithKey (same discipline as ElectionLost) so a subsequent
+	// gossip hop carries the winner's real term/score/offset, not the
+	// yielding node's stale key.
+	WinnerScore        float64
+	WinnerEpoch        int64
+	WinnerOffsetMicros int64
 }
 
 // EventType returns the event type identifier for ElectionYielded.
 func (e ElectionYielded) EventType() string { return TypeElectionYielded }
+
+// TypeReplicaBindingSuperseded is the O18 partition double-win resolution
+// signal. See ReplicaBindingSuperseded.
+const TypeReplicaBindingSuperseded = "capsule.replica_binding_superseded"
+
+// ReplicaBindingSuperseded is emitted (O18) when the epoch-aware ingest merge
+// (capsule.Manager.MergeReplica) determines that a replica slot's binding has
+// been superseded by a strictly-better binding naming a DIFFERENT live node —
+// the partition double-win case. It carries the winner's frozen binding key so
+// every node resolves the slot identically from the tuple alone.
+//
+// Actuation (mirrors the intentional-teardown path the capsule-delete uses,
+// NOT the O14c election-yield bus round-trip):
+//   - MergeReplica has ALREADY re-pointed the local store binding to the winner
+//     before this event is published (the durable ReplicaState is the source of
+//     truth; nothing here needs to re-point it).
+//   - CapsuleHandler.onManagerEvent bridges the capsule-manager event onto this
+//     node event (for observability / any subscriber) AND, when this node is
+//     NOT the winner, tears the loser's local container down via
+//     runtimeRollback.StopContainer — the O2 ignore-set path — so the stop does
+//     not self-trigger crash recovery / re-election. The winner no-ops.
+//
+// Resolution is terminal and drives no re-election: the winner is already
+// known, so both partitioned holders converge with no round-trip.
+type ReplicaBindingSuperseded struct {
+	BaseEvent
+	CapsuleID          string
+	ReplicaID          string
+	ClusterPath        string
+	WinnerNodeID       string
+	WinnerEpoch        int64
+	WinnerScore        float64
+	WinnerOffsetMicros int64
+}
+
+// EventType returns the event type identifier for ReplicaBindingSuperseded.
+func (e ReplicaBindingSuperseded) EventType() string { return TypeReplicaBindingSuperseded }
 
 // GroupClaimYielded is the group twin of ElectionYielded (O14c). When a
 // node that briefly won a same-node group election observes a
@@ -748,6 +809,15 @@ type GroupClaimYielded struct {
 	ClusterPath  string
 	MemberIDs    []string // topological order, as started
 	WinnerNodeID string
+
+	// WinnerScore, WinnerEpoch, WinnerOffsetMicros are the winner's FROZEN
+	// O18 group binding key, mirrored onto the yielding node's member replica
+	// "0" bindings via AssignReplicaWithKey (same discipline as ElectionYielded)
+	// so a subsequent gossip hop carries the winner's real term/score/offset,
+	// not the yielding node's stale key.
+	WinnerScore        float64
+	WinnerEpoch        int64
+	WinnerOffsetMicros int64
 }
 
 // EventType returns the event type identifier for GroupClaimYielded.
@@ -788,6 +858,15 @@ type GroupClaimWon struct {
 	MemberIDs   []string // topological order
 	NodeID      string   // local node ID
 	Score       float64
+
+	// GroupEpoch and WinnerOffsetMicros are the FROZEN O18 group binding key:
+	// the round term this win bid for the group and the winning claim's O14b
+	// priority-delay offset. The runtime bridge freezes (GroupEpoch, Score,
+	// WinnerOffsetMicros) onto EVERY member's replica "0" binding via
+	// AssignReplicaWithKey so the group members are fenced across a partition
+	// heal by the same MergeReplica machinery as any single-replica capsule.
+	GroupEpoch         int64
+	WinnerOffsetMicros int64
 }
 
 func (e GroupClaimWon) EventType() string { return TypeGroupClaimWon }
@@ -798,6 +877,15 @@ type GroupClaimLost struct {
 	GroupID      string
 	ClusterPath  string
 	WinnerNodeID string
+
+	// WinnerScore, WinnerEpoch, WinnerOffsetMicros carry the winner's FROZEN
+	// O18 group binding key. Carried for symmetry with GroupClaimWon/Yielded;
+	// losing nodes adopt the identical tuple onto their member bindings via
+	// the epoch-aware MergeReplica when the winner's member announcements
+	// arrive over the orbit.
+	WinnerScore        float64
+	WinnerEpoch        int64
+	WinnerOffsetMicros int64
 }
 
 func (e GroupClaimLost) EventType() string { return TypeGroupClaimLost }

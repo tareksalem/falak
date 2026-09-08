@@ -662,6 +662,48 @@ Session 18 manual end-to-end pass.
 
 ## Fixed (manual testing pass)
 
+### F40. O18 — Partition double-win: two nodes could each run the same replica, unresolved on heal (binding epoch)
+
+**Problem.** Under a network partition each side self-elects and both bind+run the
+SAME replica; `ReplicaState` was last-writer-wins with no term, so on heal nothing
+detected or resolved the duplicate. Pure "highest O14 key wins" is NOT safe — the
+restart-stale case corrupts (a dead node's persisted binding, higher score / older
+term, would evict its live replacement).
+
+**Fix (Session 22, architect-approved `o18-binding-epoch.md`).** A monotonic
+per-(capsule, replicaID) **epoch** leads the binding comparator (epoch → frozen O14
+score → offset → nodeID; one `capsule.BindingKeyBetter` used by both election
+`isBetter` and `MergeReplica`). `roundTerm = observedEpoch+1` frozen onto the binding
+at win via `AssignReplicaWithKey`; winner + every loser/yield mirror store the
+IDENTICAL frozen tuple (it rides inside gossiped `ReplicaState`, never recomputed),
+so both sides resolve with no round-trip. Detection replaced the two broken ingest
+paths (blind `Receive`→`store.Update` clobber + the `status` path that DROPPED
+`update.Replicas`) with epoch-aware `Manager.MergeReplica`. Resolution reuses the
+O14c actuator: the loser stops its container via the **O2 ignore-set** (no
+re-election storm); winner no-ops. Store persistence is free (JSON blob; legacy rows
+load epoch 0, superseded by any epoch ≥1). **Group-claim epoch fast-follow LANDED**
+the same session: `GroupClaim.group_epoch`, `observedGroupEpoch+1`, group member
+bindings now use `AssignReplicaWithKey` so a same-group partition double-win is
+fenced by the existing single-replica resolution (group members are capsules with
+replica "0").
+
+**Code-review hardening (6 findings, all resolved):** #1 observedEpoch race —
+verified false-positive (production reads the `Manager.Get` snapshot), documented;
+#2 same-node re-announce no longer regresses resolved IP/ports/status (monotonic
+merge); #3 no spurious superseded event on ordinary crash-recovery (unbound slot
+adopts silently); #4 event doc corrected to the real actuator wiring; #5 MergeReplica
+writes only when the slice actually changed (no UpdatedAt churn on hot gossip);
+#6 group-epoch (the fast-follow above).
+
+**Status: Fixed (Session 22), unit-tested + build/vet green.** Tests: comparator
+total-order + epoch precedence; restart-stale (dead can't evict live); MergeReplica
+adopt/keep/idempotent + the three hardening cases; group round-term + member keying;
+existing O14/O14c/O17/group suites still pass under `-short -race`.
+
+**Deferred (documented):** the `node/sync` periodic reconcile backstop (primary
+gossip-receive detection covers the common heal; backstop is for the rare
+no-fresh-gossip three-way heal) and its heal-storm batching options.
+
 ### F39. O17 — Capsule FSM couldn't represent a multi-replica capsule (election_won fired N times on one machine)
 
 **Observed (live, Session 22).** During multi-replica initial placement, replicas

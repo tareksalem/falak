@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -51,6 +52,28 @@ const (
 	EventCapsuleStopped        = "capsule.stopped"
 	EventCapsuleStatusChanged  = "capsule.status_changed"
 	EventCapsuleGroupReleased  = "capsule.group_released"
+
+	// EventReplicaBindingSuperseded fires (O18) when the epoch-aware ingest
+	// merge or the periodic reconcile backstop determines that a replica's
+	// durable binding has been superseded by a strictly-better binding
+	// naming a DIFFERENT node — the partition double-win case. The node
+	// bridge translates it to events.ReplicaBindingSuperseded; the loser (the
+	// node still running the container locally) stops it through the O2
+	// ignore-set and re-points, while the winner no-ops. Meta carries the
+	// winner's frozen tuple (see the MetaSuperseded* keys).
+	EventReplicaBindingSuperseded = "capsule.replica_binding_superseded"
+)
+
+// ManagerEvent.Meta keys for EventReplicaBindingSuperseded. The winner's
+// frozen binding key travels on the side-band Meta map because it is not a
+// field of the Capsule snapshot; the node bridge reads these to build the
+// events.ReplicaBindingSuperseded payload every node resolves independently.
+const (
+	MetaSupersededReplicaID    = "replica_id"
+	MetaSupersededWinnerNodeID = "winner_node_id"
+	MetaSupersededWinnerEpoch  = "winner_epoch"
+	MetaSupersededWinnerScore  = "winner_score"
+	MetaSupersededWinnerOffset = "winner_offset_micros"
 )
 
 // MetaPreviousGroupID is the ManagerEvent.Meta key carrying the previous
@@ -482,8 +505,28 @@ func (m *Manager) Delete(ctx context.Context, id CapsuleID) error {
 func (m *Manager) Receive(c *Capsule) error {
 	existing := m.store.Get(c.ID)
 	if existing != nil {
-		if err := m.store.Update(c); err != nil {
+		// Epoch-aware update (O18). The old path blindly wrote the whole
+		// incoming capsule, clobbering the local Replicas slice last-writer-
+		// wins — a stale re-announce could silently overwrite a live binding.
+		// Instead: update the non-replica metadata while PRESERVING the local
+		// bindings, then reconcile each incoming replica through MergeReplica
+		// so the epoch/key comparator decides every slot and a supersession
+		// fires its event. An announcement with an empty Replicas slice (e.g.
+		// a freshly-received capsule with no placements yet) leaves local
+		// bindings untouched.
+		incomingReplicas := c.Replicas
+		metaOnly := *c
+		metaOnly.Replicas = append([]ReplicaState(nil), existing.Replicas...)
+		if err := m.store.Update(&metaOnly); err != nil {
 			return fmt.Errorf("failed to update received capsule: %w", err)
+		}
+		for _, ir := range incomingReplicas {
+			if _, err := m.MergeReplica(c.ID, ir); err != nil {
+				m.logger.Debug("merge received replica failed",
+					zap.String("id", c.ID.String()),
+					zap.String("replica_id", string(ir.ReplicaID)),
+					zap.Error(err))
+			}
 		}
 		m.logger.Debug("capsule updated from mesh",
 			zap.String("id", c.ID.String()),
@@ -690,7 +733,48 @@ func (m *Manager) getLifecycle(id CapsuleID) *Lifecycle {
 // (replicaID, nodeID) updates the existing slot instead of appending.
 // If the replica already exists with a different node ID, the entry
 // is overwritten — the latest writer wins.
+//
+// AssignReplica leaves the O18 binding key (Epoch/ClaimScore/
+// ClaimOffsetMicros) UNTOUCHED: callers that have the frozen tuple from an
+// election win use AssignReplicaWithKey so the durable binding carries the
+// term that makes it comparable across a partition heal. Legacy callers that
+// only re-point the node (mirror-on-lost, yield) go through here and preserve
+// whatever key the slot already held.
 func (m *Manager) AssignReplica(id CapsuleID, replicaID ReplicaID, nodeID string) error {
+	return m.assignReplica(id, replicaID, nodeID, nil)
+}
+
+// AssignReplicaWithKey records a replica→node binding AND freezes the O18
+// binding key (epoch + the winning claim's O14 score/offset) onto the slot.
+// The election win path and every loser-side mirror (ElectionLost, yield,
+// binding-superseded) call this with the IDENTICAL tuple that rode inside the
+// gossiped ReplicaState, so the durable binding is byte-for-byte the same on
+// every node and the comparator resolves the slot deterministically without a
+// round-trip. epoch < 0 is rejected; the tuple is written verbatim otherwise.
+func (m *Manager) AssignReplicaWithKey(id CapsuleID, replicaID ReplicaID, nodeID string, epoch int64, claimScore float64, claimOffsetMicros int64) error {
+	if epoch < 0 {
+		return fmt.Errorf("capsule %s replica %s: negative binding epoch %d", id, replicaID, epoch)
+	}
+	return m.assignReplica(id, replicaID, nodeID, &bindingKey{
+		epoch:  epoch,
+		score:  claimScore,
+		offset: claimOffsetMicros,
+	})
+}
+
+// bindingKey is the frozen O18 tuple passed through the internal assign path.
+// A nil *bindingKey means "leave the slot's existing key untouched".
+type bindingKey struct {
+	epoch  int64
+	score  float64
+	offset int64
+}
+
+// assignReplica is the shared implementation behind AssignReplica and
+// AssignReplicaWithKey. When key is non-nil the frozen O18 tuple is written
+// onto the slot (created or updated); when nil the slot's existing key is
+// preserved.
+func (m *Manager) assignReplica(id CapsuleID, replicaID ReplicaID, nodeID string, key *bindingKey) error {
 	c := m.store.Get(id)
 	if c == nil {
 		return fmt.Errorf("capsule %s not found", id)
@@ -703,17 +787,28 @@ func (m *Manager) AssignReplica(id CapsuleID, replicaID ReplicaID, nodeID string
 			c.Replicas[i].NodeID = nodeID
 			c.Replicas[i].Status = enums.CapsuleStatusEnum.Assigned()
 			c.Replicas[i].StartedAt = time.Now()
+			if key != nil {
+				c.Replicas[i].Epoch = key.epoch
+				c.Replicas[i].ClaimScore = key.score
+				c.Replicas[i].ClaimOffsetMicros = key.offset
+			}
 			found = true
 			break
 		}
 	}
 	if !found {
-		c.Replicas = append(c.Replicas, ReplicaState{
+		rs := ReplicaState{
 			ReplicaID: replicaID,
 			NodeID:    nodeID,
 			Status:    enums.CapsuleStatusEnum.Assigned(),
 			StartedAt: time.Now(),
-		})
+		}
+		if key != nil {
+			rs.Epoch = key.epoch
+			rs.ClaimScore = key.score
+			rs.ClaimOffsetMicros = key.offset
+		}
+		c.Replicas = append(c.Replicas, rs)
 	}
 	c.UpdatedAt = time.Now()
 	// Hold the manager mutex across the store Update so the store's
@@ -728,11 +823,225 @@ func (m *Manager) AssignReplica(id CapsuleID, replicaID ReplicaID, nodeID string
 		return fmt.Errorf("failed to persist replica assignment: %w", err)
 	}
 
-	m.logger.Info("capsule replica assigned",
+	fields := []zap.Field{
 		zap.String("id", id.String()),
 		zap.String("replica_id", string(replicaID)),
-		zap.String("node_id", nodeID))
+		zap.String("node_id", nodeID),
+	}
+	if key != nil {
+		fields = append(fields, zap.Int64("epoch", key.epoch))
+	}
+	m.logger.Info("capsule replica assigned", fields...)
 	return nil
+}
+
+// MergeReplica reconciles a single replica binding received from the mesh
+// against the local durable binding, honouring the O18 epoch/key total order.
+// It is the epoch-aware replacement for the old blind whole-slice clobber
+// (Receive → store.Update) and for the status path that dropped replicas
+// entirely — the detection SEAM for the partition double-win. Per replicaID:
+//
+//   - No local slot → adopt the incoming binding (first observation).
+//   - Incoming names an empty node (an unbind announce) → never supersede a
+//     live local binding; adopt only when the local slot is also unbound
+//     (an idempotent metadata refresh).
+//   - Same node → idempotent refresh: take the incoming IP/Ports/Status and
+//     the incoming key when its epoch is at least the local epoch (the holder
+//     re-announcing its own latest term). Never emits a supersession — same
+//     holder is not a conflict.
+//   - Incoming strictly Supersedes local → adopt incoming (this also rejects a
+//     STALE re-announce: a lower-epoch binding never wins). The previous local
+//     holder is the loser; emit EventReplicaBindingSuperseded naming the
+//     incoming winner + its frozen tuple.
+//   - Local strictly Supersedes incoming (incoming is the stale loser naming a
+//     different live node) → keep local; emit EventReplicaBindingSuperseded
+//     naming the LOCAL winner so the node that sent the stale binding stops.
+//
+// Both non-equal-node branches emit the SAME winner verdict on every node
+// (the comparator is a strict total order over distinct nodes), so the two
+// partitioned holders independently converge: exactly one is the winner, and
+// only the loser stops its container. The supersession event is emitted after
+// the store write and outside the manager lock. superseded reports whether a
+// supersession verdict fired (winner named a different node than some prior
+// live holder); err is non-nil only on a missing capsule or a store failure.
+func (m *Manager) MergeReplica(id CapsuleID, incoming ReplicaState) (superseded bool, err error) {
+	c := m.store.Get(id)
+	if c == nil {
+		return false, fmt.Errorf("capsule %s not found", id)
+	}
+
+	var (
+		changed   bool
+		fireEvent bool
+		winner    ReplicaState
+		loserNode string
+	)
+
+	m.mu.Lock()
+	idx := -1
+	for i, r := range c.Replicas {
+		if r.ReplicaID == incoming.ReplicaID {
+			idx = i
+			break
+		}
+	}
+
+	switch {
+	case idx == -1:
+		// First observation of this replica slot — adopt as-is.
+		c.Replicas = append(c.Replicas, incoming)
+		changed = true
+	case incoming.NodeID == "":
+		// Unbind announce: never let it clobber a live binding. Refresh only
+		// when the local slot is itself unbound (and only when it changes).
+		if c.Replicas[idx].NodeID == "" && !replicaStateEqual(c.Replicas[idx], incoming) {
+			c.Replicas[idx] = incoming
+			changed = true
+		}
+	case c.Replicas[idx].NodeID == incoming.NodeID:
+		// Same holder — idempotent, MONOTONIC-FORWARD refresh. Out-of-order
+		// gossip must not roll the slot backwards: keep the higher-epoch key,
+		// never blank a resolved IP/ports, and never regress a more-advanced
+		// lifecycle status (e.g. a delayed Assigned announce arriving after a
+		// Running one).
+		merged := mergeSameNodeReplica(c.Replicas[idx], incoming)
+		if !replicaStateEqual(c.Replicas[idx], merged) {
+			c.Replicas[idx] = merged
+			changed = true
+		}
+	case incoming.Supersedes(c.Replicas[idx]):
+		// Incoming wins — adopt it. A supersession event fires ONLY when a
+		// DIFFERENT LIVE previous holder is displaced (the partition
+		// double-win). If the local slot was unbound (NodeID==""), this is
+		// ordinary (re-)placement — e.g. a crash-recovery re-election binding
+		// a fresh winner — NOT a double-win, so adopt silently. Firing here
+		// would fan out spurious binding-superseded stops cluster-wide on
+		// every normal recovery.
+		if c.Replicas[idx].NodeID != "" {
+			loserNode = c.Replicas[idx].NodeID
+			winner = incoming
+			fireEvent = true
+		}
+		c.Replicas[idx] = incoming
+		changed = true
+	case c.Replicas[idx].Supersedes(incoming):
+		// Local wins: incoming is a stale loser naming a different live node.
+		// Keep local (no store write); the winner verdict tells the incoming
+		// node to stop.
+		loserNode = incoming.NodeID
+		winner = c.Replicas[idx]
+		fireEvent = true
+	default:
+		// Comparator returned neither-better for distinct nodes — impossible
+		// under the strict total order, but treat defensively as "keep local".
+	}
+
+	// Persist (and bump UpdatedAt) ONLY when the slice actually changed — the
+	// ingest loop calls MergeReplica once per incoming replica on every
+	// announcement/status message, so no-op branches must not churn the store
+	// or make the capsule look freshly-updated to downstream consumers.
+	if changed {
+		c.UpdatedAt = time.Now()
+		if updErr := m.store.Update(c); updErr != nil {
+			m.mu.Unlock()
+			return false, fmt.Errorf("failed to persist merged replica: %w", updErr)
+		}
+	}
+	m.mu.Unlock()
+
+	if fireEvent {
+		m.logger.Info("replica binding superseded (O18)",
+			zap.String("id", id.String()),
+			zap.String("replica_id", string(incoming.ReplicaID)),
+			zap.String("winner_node", winner.NodeID),
+			zap.String("loser_node", loserNode),
+			zap.Int64("winner_epoch", winner.Epoch),
+			zap.Float64("winner_score", winner.ClaimScore))
+		m.emitReplicaBindingSuperseded(id, winner)
+		return true, nil
+	}
+	return false, nil
+}
+
+// mergeSameNodeReplica reconciles a same-holder re-announce into the local slot
+// monotonically: the epoch/key never rolls backward, a resolved IP/ports is
+// never blanked by an emptier announce, and a more-advanced lifecycle status is
+// never regressed. This makes the same-node ingest branch order-insensitive
+// against out-of-order gossip.
+func mergeSameNodeReplica(local, incoming ReplicaState) ReplicaState {
+	merged := incoming
+	if local.Epoch > incoming.Epoch {
+		merged.Epoch = local.Epoch
+		merged.ClaimScore = local.ClaimScore
+		merged.ClaimOffsetMicros = local.ClaimOffsetMicros
+	}
+	if merged.IP == "" {
+		merged.IP = local.IP
+	}
+	if len(merged.Ports) == 0 {
+		merged.Ports = local.Ports
+	}
+	if replicaStatusRank(local.Status) > replicaStatusRank(merged.Status) {
+		merged.Status = local.Status
+		merged.StartedAt = local.StartedAt
+	}
+	return merged
+}
+
+// replicaStatusRank orders the per-replica lifecycle for monotonic merges.
+// Non-progress states (unbound / created / announced / electing) rank 0.
+func replicaStatusRank(s enums.CapsuleStatus) int {
+	switch s {
+	case enums.CapsuleStatusEnum.Assigned():
+		return 1
+	case enums.CapsuleStatusEnum.Executing():
+		return 2
+	case enums.CapsuleStatusEnum.Running():
+		return 3
+	case enums.CapsuleStatusEnum.Stopping():
+		return 4
+	case enums.CapsuleStatusEnum.Stopped():
+		return 5
+	default:
+		return 0
+	}
+}
+
+// replicaStateEqual reports whether two replica states are field-for-field
+// identical (including the resolved port slice), so MergeReplica can skip a
+// store write when a merge produced no change.
+func replicaStateEqual(a, b ReplicaState) bool {
+	if a.ReplicaID != b.ReplicaID || a.NodeID != b.NodeID || a.Status != b.Status ||
+		!a.StartedAt.Equal(b.StartedAt) || a.IP != b.IP || a.Epoch != b.Epoch ||
+		a.ClaimScore != b.ClaimScore || a.ClaimOffsetMicros != b.ClaimOffsetMicros {
+		return false
+	}
+	if len(a.Ports) != len(b.Ports) {
+		return false
+	}
+	for i := range a.Ports {
+		if a.Ports[i] != b.Ports[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// emitReplicaBindingSuperseded fires EventReplicaBindingSuperseded carrying the
+// winning binding's frozen tuple on the side-band Meta map. Called after the
+// store write and outside m.mu.
+func (m *Manager) emitReplicaBindingSuperseded(id CapsuleID, winner ReplicaState) {
+	c := m.store.Get(id)
+	if c == nil {
+		return
+	}
+	m.emitWithMeta(EventReplicaBindingSuperseded, c, map[string]string{
+		MetaSupersededReplicaID:    string(winner.ReplicaID),
+		MetaSupersededWinnerNodeID: winner.NodeID,
+		MetaSupersededWinnerEpoch:  strconv.FormatInt(winner.Epoch, 10),
+		MetaSupersededWinnerScore:  strconv.FormatFloat(winner.ClaimScore, 'g', -1, 64),
+		MetaSupersededWinnerOffset: strconv.FormatInt(winner.ClaimOffsetMicros, 10),
+	})
 }
 
 // UnassignReplica clears the node binding for a replica whose container is
