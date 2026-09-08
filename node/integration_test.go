@@ -139,6 +139,9 @@ func getBootstrapAddr(n *Node) string {
 // --- Tests ---
 
 func TestSingleNodeCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "solo1", 0)
 	joinCluster(t, n1, "test/solo")
 
@@ -159,6 +162,9 @@ func TestSingleNodeCluster(t *testing.T) {
 }
 
 func TestTwoNodeCluster_JoinAndDrop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "pair1", 0)
 	joinCluster(t, n1, "test/pair")
 
@@ -195,6 +201,9 @@ func TestTwoNodeCluster_JoinAndDrop(t *testing.T) {
 }
 
 func TestThreeNodeCluster_DropOne(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "tri1", 0)
 	joinCluster(t, n1, "test/tri")
 
@@ -232,6 +241,9 @@ func TestThreeNodeCluster_DropOne(t *testing.T) {
 }
 
 func TestFiveNodeCluster_DropTwo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	nodes := make([]*Node, 5)
 	cluster := "test/five"
 
@@ -325,6 +337,9 @@ func TestTenNodeCluster(t *testing.T) {
 }
 
 func TestMultiCluster_Isolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	// Node1 joins cluster A and cluster B
 	// Node2 joins cluster A only
 	// Node3 joins cluster B only
