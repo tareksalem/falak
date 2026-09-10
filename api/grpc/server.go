@@ -6,6 +6,7 @@ package grpc
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -19,6 +20,8 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
 
 	"github.com/tareksalem/falak/api/core"
@@ -35,13 +38,19 @@ const DefaultMaxPortRetries = 20
 // a single port via content-type sniffing (gRPC uses HTTP/2 with
 // application/grpc content-type).
 type Server struct {
-	core            *core.Core
-	grpcServer      *grpc.Server
-	httpMux         *http.ServeMux
-	logger          *zap.Logger
-	addr            string
-	maxPortRetries  int
-	tlsConfig       *tls.Config
+	core           *core.Core
+	grpcServer     *grpc.Server
+	httpMux        *http.ServeMux
+	logger         *zap.Logger
+	addr           string
+	maxPortRetries int
+	tlsConfig      *tls.Config
+
+	// gwConn is the loopback gRPC client the REST gateway dials back
+	// through, so REST requests traverse the SAME interceptor chain
+	// (authn/authz/audit) as native gRPC instead of the in-process
+	// dispatch that bypasses it. Built in Start (needs the resolved addr).
+	gwConn *grpc.ClientConn
 
 	mu     sync.Mutex
 	ctx    context.Context
@@ -107,48 +116,15 @@ func NewServer(c *core.Core, opts ...ServerOption) *Server {
 		s.grpcServer = grpc.NewServer()
 	}
 
-	// Build service implementations once — shared between gRPC server
-	// and the in-process grpc-gateway mux.
-	capsuleSrv := &capsuleService{core: c}
-	clusterSrv := &clusterService{core: c}
-	systemSrv := &systemService{core: c}
-	serviceSrv := &serviceService{core: c}
-	nodeSrv := &nodeService{core: c}
-
 	// Register gRPC services.
-	pb.RegisterCapsuleServiceServer(s.grpcServer, capsuleSrv)
-	pb.RegisterClusterServiceServer(s.grpcServer, clusterSrv)
-	pb.RegisterSystemServiceServer(s.grpcServer, systemSrv)
-	pb.RegisterServiceServiceServer(s.grpcServer, serviceSrv)
-	pb.RegisterNodeServiceServer(s.grpcServer, nodeSrv)
+	pb.RegisterCapsuleServiceServer(s.grpcServer, &capsuleService{core: c})
+	pb.RegisterClusterServiceServer(s.grpcServer, &clusterService{core: c})
+	pb.RegisterSystemServiceServer(s.grpcServer, &systemService{core: c})
+	pb.RegisterServiceServiceServer(s.grpcServer, &serviceService{core: c})
+	pb.RegisterNodeServiceServer(s.grpcServer, &nodeService{core: c})
 
 	// Enable gRPC reflection for debugging (grpcurl, grpcui).
 	reflection.Register(s.grpcServer)
-
-	// Build grpc-gateway mux that dispatches REST → in-process server
-	// implementations. NOTE: the in-process dispatch path bypasses the
-	// gRPC interceptor chain, so HTTP requests do NOT yet enforce the
-	// same mTLS / auth guarantees as the gRPC path. This is a documented
-	// follow-up from 11B.20 — see docs/api.md ("HTTP mTLS gap"). The
-	// Service endpoints inherit that gap, just like the capsule
-	// endpoints already do; closing it is a single-PR change that
-	// applies an HTTP middleware around gwmux for the production wiring.
-	gwmux := gwruntime.NewServeMux()
-	if err := pb.RegisterCapsuleServiceHandlerServer(context.Background(), gwmux, capsuleSrv); err != nil {
-		panic(fmt.Sprintf("register capsule gateway: %v", err))
-	}
-	if err := pb.RegisterClusterServiceHandlerServer(context.Background(), gwmux, clusterSrv); err != nil {
-		panic(fmt.Sprintf("register cluster gateway: %v", err))
-	}
-	if err := pb.RegisterSystemServiceHandlerServer(context.Background(), gwmux, systemSrv); err != nil {
-		panic(fmt.Sprintf("register system gateway: %v", err))
-	}
-	if err := pb.RegisterServiceServiceHandlerServer(context.Background(), gwmux, serviceSrv); err != nil {
-		panic(fmt.Sprintf("register service gateway: %v", err))
-	}
-	if err := pb.RegisterNodeServiceHandlerServer(context.Background(), gwmux, nodeSrv); err != nil {
-		panic(fmt.Sprintf("register node gateway: %v", err))
-	}
 
 	// Register HTTP health endpoints.
 	s.httpMux.HandleFunc("/healthz", s.handleHealthz)
@@ -159,10 +135,90 @@ func NewServer(c *core.Core, opts ...ServerOption) *Server {
 	sse := falakhttp.NewSSEHandler(c, s.logger.Named("sse"))
 	sse.RegisterRoutes(s.httpMux)
 
-	// Mount grpc-gateway as the catch-all for /v1alpha1/* REST routes.
-	s.httpMux.Handle("/v1alpha1/", gwmux)
+	// NOTE: the /v1alpha1/* REST gateway is mounted in Start(), not here,
+	// because it dials back through the loopback gRPC server (so REST
+	// traverses the same interceptor chain as gRPC) and that requires the
+	// resolved listen address, which is only known after the bind.
 
 	return s
+}
+
+// registerGateway builds the grpc-gateway mux dialing BACK through the local
+// gRPC server over loopback, and mounts it at /v1alpha1/*. Dialing back (vs.
+// the old in-process RegisterXServiceHandlerServer) is what makes REST requests
+// traverse the identical authn/authz/audit interceptor chain as native gRPC:
+// grpc-gateway forwards the incoming HTTP Authorization header to gRPC metadata,
+// so the caller's bearer token reaches the interceptors unchanged.
+func (s *Server) registerGateway(ctx context.Context) error {
+	conn, err := s.dialLoopback(ctx)
+	if err != nil {
+		return fmt.Errorf("api gateway: dial loopback: %w", err)
+	}
+	s.gwConn = conn
+
+	gwmux := gwruntime.NewServeMux()
+	regs := []struct {
+		name string
+		fn   func(context.Context, *gwruntime.ServeMux, *grpc.ClientConn) error
+	}{
+		{"capsule", pb.RegisterCapsuleServiceHandler},
+		{"cluster", pb.RegisterClusterServiceHandler},
+		{"system", pb.RegisterSystemServiceHandler},
+		{"service", pb.RegisterServiceServiceHandler},
+		{"node", pb.RegisterNodeServiceHandler},
+	}
+	for _, r := range regs {
+		if err := r.fn(ctx, gwmux, conn); err != nil {
+			return fmt.Errorf("api gateway: register %s handler: %w", r.name, err)
+		}
+	}
+
+	// Catch-all for REST routes. Exact SSE/health paths registered above
+	// still win over this prefix handler.
+	s.httpMux.Handle("/v1alpha1/", gwmux)
+	return nil
+}
+
+// dialLoopback opens the gateway's client connection to the server's own
+// listen address. In TLS mode it trusts exactly the server's presented leaf
+// (added to a private root pool, ServerName "localhost" — a SAN on the leaf),
+// so no CA material has to be threaded in and verification is real, not
+// skipped. In plaintext mode it uses insecure transport creds (grpc still
+// speaks HTTP/2, which the h2c handler accepts). The dial is lazy, so it is
+// fine that serve() has not started yet.
+func (s *Server) dialLoopback(_ context.Context) (*grpc.ClientConn, error) {
+	target := loopbackTarget(s.addr)
+
+	var creds credentials.TransportCredentials
+	if s.tlsConfig != nil {
+		pool := x509.NewCertPool()
+		for _, c := range s.tlsConfig.Certificates {
+			for _, der := range c.Certificate {
+				if crt, perr := x509.ParseCertificate(der); perr == nil {
+					pool.AddCert(crt)
+				}
+			}
+		}
+		creds = credentials.NewTLS(&tls.Config{RootCAs: pool, ServerName: "localhost"})
+	} else {
+		creds = insecure.NewCredentials()
+	}
+
+	return grpc.NewClient(target, grpc.WithTransportCredentials(creds))
+}
+
+// loopbackTarget turns the server's listen address into a concrete loopback
+// dial target: a wildcard/empty host (":9090", "0.0.0.0:9090", "[::]:9090")
+// becomes 127.0.0.1, since the gateway always dials the local process.
+func loopbackTarget(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // Start begins serving on the configured address. It multiplexes gRPC
@@ -179,6 +235,13 @@ func (s *Server) Start(ctx context.Context) error {
 		return err
 	}
 	s.addr = resolvedAddr
+
+	// Mount the REST gateway now that the bound address is known. It dials
+	// back through this same address so REST enforces the same auth as gRPC.
+	if err := s.registerGateway(s.ctx); err != nil {
+		lis.Close()
+		return err
+	}
 
 	s.logger.Info("api server starting",
 		zap.String("addr", s.addr))
@@ -226,6 +289,9 @@ func (s *Server) Start(ctx context.Context) error {
 		s.logger.Info("api server draining")
 		s.grpcServer.GracefulStop()
 		httpServer.Close()
+		if s.gwConn != nil {
+			s.gwConn.Close()
+		}
 		s.logger.Info("api server stopped")
 	}()
 
