@@ -17,7 +17,7 @@ priority. Do them roughly top-to-bottom; the four marked **blocker** gate the be
 |---|---|---|---|---|
 | M0 | In-flight correctness | finish this session's fixes | 🔄 | **yes (blocker)** |
 | M1 | Correctness & HA safety | partitions, placement fairness | ⬜ | **yes (blocker)** |
-| M2 | Security baseline | TLS + token auth | ⬜ | **yes (blocker)** |
+| M2 | Security baseline | TLS + token auth | 🔄 built; smoke test pending | **yes (blocker)** |
 | M3 | Testing & release hygiene | green + soak (proves M0–M2) | ⬜ | **yes (blocker)** |
 | M4 | Operability & CLI | command tree + packaging (can install?) | 🔄 | yes |
 | M5 | Docs | user-facing docs (can learn it?) | ⬜ | yes |
@@ -68,18 +68,28 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
 - ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M3 too.
 - ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
 
-## M2 — Security baseline  ← **beta blocker**
+## M2 — Security baseline  ← **beta blocker**  (🔄 built; live smoke test pending)
 _Goal: a stranger exposing `:9090` is not instantly owned. Architecture: TLS on the API by
 default; token auth layered on the existing mTLS interceptors (`api/auth/`)._
+_Design: [`api-security-m2.md`]. Trust model + operator runbook + smoke test:
+[`security-model.md`](security-model.md)._
 
-- ⬜ **TLS-by-default for the API** (or explicit localhost-only bind as the safe default).
-  Wire the existing mTLS scaffold (`api/auth/mtls.go`) into `startAPIServer`; auto-generate
-  a cert from the cluster root key so it works out of the box; `--tls-skip-verify` is opt-in.
-- ⬜ **Bearer tokens + scopes** (carried from PROGRESS Next Steps). Issue/verify tokens,
-  coarse scopes (read / deploy / admin); `FALAK_TOKEN` + context-file token field already
-  exist client-side. Plan: `auth-hardening.md` (exists) → extend for API tokens.
-- ⬜ Audit log for control-plane mutations (create/delete/join/leave).
-- ⬜ Document the trust model (PSK = cluster admission; token = API authz; TLS = transport).
+- 🔄 **TLS for the API** — `--api-secure` serves TLS via a deterministic x509 CA derived from
+  the cluster root key (`node/auth/certs/tls_ca.go`); CA cert published to
+  `<data-dir>/api-ca.pem`. Still **opt-in**, not yet default — TLS-by-default / localhost-only
+  default bind is the remaining step.
+- ✅ **Bearer tokens + scopes** — offline-verifiable Ed25519 tokens
+  (`node/auth/apitoken`), nested scopes read/deploy/admin, default-deny table with a
+  "every registered method classified" test (`api/auth/authz.go`). Mint via
+  `falak token create` (offline, from the PSK); bootstrap-admin token minted on secure start.
+- ✅ **Audit log for control-plane mutations** — mutation-only audit interceptor
+  (`api/auth/audit.go`) records subject/scopes/method/source/result.
+- ✅ **REST parity** — grpc-gateway dials back through loopback so REST enforces the same
+  authn/authz/audit as gRPC (was an in-process bypass); regression-guarded.
+- ✅ **Trust model documented** — [`security-model.md`](security-model.md).
+- ⬜ **Live smoke test** — run the runbook in `security-model.md` against a real daemon
+  (validates key lifecycle, TLS leaf, CA file, bootstrap token, CLI over TLS). Unit +
+  integration tests are green but the daemon wiring is not yet exercised end to end.
 
 ## M3 — Testing & release hygiene  ← **beta blocker**
 _Goal: reliably green + proven under failure. Ranked here because it proves M0–M2
