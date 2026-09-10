@@ -5,6 +5,7 @@ package grpc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -40,6 +41,7 @@ type Server struct {
 	logger          *zap.Logger
 	addr            string
 	maxPortRetries  int
+	tlsConfig       *tls.Config
 
 	mu     sync.Mutex
 	ctx    context.Context
@@ -73,6 +75,20 @@ func WithGRPCOptions(opts ...grpc.ServerOption) ServerOption {
 // port.
 func WithMaxPortRetries(n int) ServerOption {
 	return func(s *Server) { s.maxPortRetries = n }
+}
+
+// WithTLSConfig enables TLS on the API listener (M2). The config's Certificates
+// must carry the node's server leaf (chaining to the cluster CA). Setting TLS
+// also FORCES maxPortRetries=0: the server cert SANs and the client's dialed
+// endpoint both assume a known port, so silently walking the port (Vite-style)
+// would break the SAN/endpoint contract. h2 is negotiated via ALPN.
+func WithTLSConfig(cfg *tls.Config) ServerOption {
+	return func(s *Server) {
+		s.tlsConfig = cfg
+		if cfg != nil {
+			s.maxPortRetries = 0
+		}
+	}
 }
 
 // NewServer creates a new API server backed by the given Core.
@@ -178,12 +194,28 @@ func (s *Server) Start(ctx context.Context) error {
 			s.httpMux.ServeHTTP(w, r)
 		}
 	})
-	httpServer := &http.Server{
-		Handler: h2c.NewHandler(muxHandler, &http2.Server{}),
+	// TLS path: serve over ALPN (h2 for gRPC, http/1.1 for REST) — no h2c
+	// wrapper, since HTTP/2 rides the TLS ALPN negotiation. Plaintext path
+	// (loopback/dev): keep H2C so gRPC clients can still negotiate HTTP/2.
+	var httpServer *http.Server
+	var serve func() error
+	if s.tlsConfig != nil {
+		cfg := s.tlsConfig.Clone()
+		if len(cfg.NextProtos) == 0 {
+			cfg.NextProtos = []string{"h2", "http/1.1"}
+		}
+		httpServer = &http.Server{Handler: muxHandler, TLSConfig: cfg}
+		// Certificates come from TLSConfig; ServeTLS with empty file args uses
+		// them and auto-enables HTTP/2 for the "h2" ALPN proto.
+		serve = func() error { return httpServer.ServeTLS(lis, "", "") }
+		s.logger.Info("api server: TLS enabled (ALPN h2)")
+	} else {
+		httpServer = &http.Server{Handler: h2c.NewHandler(muxHandler, &http2.Server{})}
+		serve = func() error { return httpServer.Serve(lis) }
 	}
 
 	go func() {
-		if err := httpServer.Serve(lis); err != nil && err != http.ErrServerClosed {
+		if err := serve(); err != nil && err != http.ErrServerClosed {
 			s.logger.Error("api server error", zap.Error(err))
 		}
 	}()
