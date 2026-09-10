@@ -47,6 +47,7 @@ workloads based on proximity, resources, and affinity (gravity).`,
 		newSystemCmd(),
 		newConfigCmd(),
 		newServiceCmd(),
+		newTokenCmd(),
 	)
 
 	if err := root.Execute(); err != nil {

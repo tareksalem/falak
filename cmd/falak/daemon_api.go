@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 
 	"go.uber.org/zap"
 
@@ -48,12 +49,21 @@ func startAPIServer(ctx context.Context, n *node.Node, listen string, disable bo
 	srv := apigrpc.NewServer(c, serverOpts...)
 
 	if sec != nil {
+		caPath, err := writeAPICACert(n, sec)
+		if err != nil {
+			return nil, err
+		}
 		tokenPath, err := mintBootstrapAdminToken(n, sec)
 		if err != nil {
 			return nil, err
 		}
 		logger.Warn("api security enabled: TLS + bearer-token authz",
+			zap.String("ca_cert", caPath),
 			zap.String("bootstrap_token", tokenPath))
+		logger.Info("configure the CLI against this secure daemon",
+			zap.String("hint", fmt.Sprintf(
+				"falak config set-context secure --endpoint %s --ca-cert %s --token \"$(cat %s)\" --set-current",
+				listen, caPath, tokenPath)))
 	}
 
 	if err := srv.Start(ctx); err != nil {

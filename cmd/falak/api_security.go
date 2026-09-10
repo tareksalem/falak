@@ -168,6 +168,30 @@ func mintBootstrapAdminToken(n *node.Node, sec *apiSecurityConfig) (string, erro
 	return path, nil
 }
 
+// writeAPICACert writes the cluster's deterministic TLS CA certificate (public;
+// not the key) to <ClusterDir>/api-ca.pem so a TLS client (the falak CLI) can
+// trust the API server's leaf. The client cannot skip verification — its
+// "insecure" path is plaintext, which a TLS server rejects — so this file is
+// the required trust anchor. Returns the file path.
+func writeAPICACert(n *node.Node, sec *apiSecurityConfig) (string, error) {
+	rootKey, ok := n.ClusterRootKey(sec.ClusterPath)
+	if !ok {
+		return "", fmt.Errorf("no cluster root key for %q", sec.ClusterPath)
+	}
+	caCertPEM, _, err := certs.ClusterTLSCA(sec.ClusterPath, rootKey)
+	if err != nil {
+		return "", fmt.Errorf("build cluster TLS CA: %w", err)
+	}
+	if err := os.MkdirAll(sec.ClusterDir, 0o700); err != nil {
+		return "", fmt.Errorf("ca cert dir: %w", err)
+	}
+	path := filepath.Join(sec.ClusterDir, "api-ca.pem")
+	if err := os.WriteFile(path, caCertPEM, 0o644); err != nil {
+		return "", fmt.Errorf("write ca cert: %w", err)
+	}
+	return path, nil
+}
+
 // newTokenID returns a random 128-bit hex identifier for a token (audit handle;
 // future revocation key).
 func newTokenID() string {
