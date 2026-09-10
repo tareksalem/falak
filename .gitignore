@@ -12,4 +12,8 @@ CLAUDE.md
 logs
 *.log
 bin/
-falak
+# The built `falak` binary. Anchored so it does NOT match the cmd/falak
+# SOURCE package (a bare `falak` matches any path component named falak and
+# silently drops the whole package from version control).
+/falak
+/cmd/falak/falak

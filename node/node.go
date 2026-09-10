@@ -26,6 +26,7 @@ import (
 	"github.com/tareksalem/falak/network/proxy"
 	"github.com/tareksalem/falak/node/auth"
 	"github.com/tareksalem/falak/node/auth/certs"
+	"github.com/tareksalem/falak/node/auth/clusterkeys"
 	"github.com/tareksalem/falak/node/health"
 	"github.com/tareksalem/falak/node/internal/events"
 	"github.com/tareksalem/falak/node/metrics"
@@ -1189,6 +1190,26 @@ func (n *Node) EventBus() events.Bus {
 // PrivateKey returns the node's private key (for signing).
 func (n *Node) PrivateKey() crypto.PrivKey {
 	return n.privateKey
+}
+
+// APITokenKey returns the cluster's API-token signing key (M2), or false when
+// this node has not joined that cluster. The API server uses it to verify
+// bearer tokens offline (and to mint the bootstrap admin token).
+func (n *Node) APITokenKey(clusterPath string) (*clusterkeys.APITokenKey, bool) {
+	if n.authenticator == nil {
+		return nil, false
+	}
+	return n.authenticator.GetAPITokenKey(clusterPath)
+}
+
+// ClusterRootKey returns the cluster's Ed25519 root key, or false when this
+// node has not joined that cluster. Used to derive the deterministic x509 TLS
+// CA + the API server's TLS leaf (M2).
+func (n *Node) ClusterRootKey(clusterPath string) (*clusterkeys.ClusterRootKey, bool) {
+	if n.authenticator == nil {
+		return nil, false
+	}
+	return n.authenticator.GetClusterRootKey(clusterPath)
 }
 
 // Capsules returns the node's capsule manager for capsule CRUD operations.

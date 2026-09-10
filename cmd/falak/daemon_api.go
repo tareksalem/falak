@@ -1,0 +1,66 @@
+package main
+
+import (
+	"context"
+
+	"go.uber.org/zap"
+
+	apicore "github.com/tareksalem/falak/api/core"
+	apigrpc "github.com/tareksalem/falak/api/grpc"
+	"github.com/tareksalem/falak/node"
+)
+
+// startAPIServer wires the gRPC + HTTP API server on top of the running
+// node. Returns (nil, nil) when the operator disabled the API surface
+// (--api-disable or empty --api-listen). The caller is responsible for
+// calling Stop() during shutdown.
+//
+// When sec is non-nil the M2 security posture is enabled: TLS + bearer-token
+// authn/authz + mutation audit, and a bootstrap-admin token is minted to disk.
+// A nil sec keeps the plaintext, unauthenticated local/dev default so existing
+// callers are unaffected.
+func startAPIServer(ctx context.Context, n *node.Node, listen string, disable bool, logger *zap.Logger, sec *apiSecurityConfig) (*apigrpc.Server, error) {
+	if disable || listen == "" {
+		logger.Info("api server disabled (set --api-listen to enable)")
+		return nil, nil
+	}
+
+	facade := node.NewAPIFacade(n)
+	svcFacade := node.NewAPIServiceFacade(n)
+
+	c := apicore.New(facade,
+		apicore.WithLogger(logger.Named("api")),
+		apicore.WithServices(svcFacade),
+	)
+
+	serverOpts := []apigrpc.ServerOption{
+		apigrpc.WithAddr(listen),
+		apigrpc.WithServerLogger(logger.Named("api")),
+	}
+	if sec != nil {
+		secOpts, err := secureAPIServerOptions(n, sec)
+		if err != nil {
+			return nil, err
+		}
+		serverOpts = append(serverOpts, secOpts...)
+	}
+
+	srv := apigrpc.NewServer(c, serverOpts...)
+
+	if sec != nil {
+		tokenPath, err := mintBootstrapAdminToken(n, sec)
+		if err != nil {
+			return nil, err
+		}
+		logger.Warn("api security enabled: TLS + bearer-token authz",
+			zap.String("bootstrap_token", tokenPath))
+	}
+
+	if err := srv.Start(ctx); err != nil {
+		return nil, err
+	}
+	// Use the resolved addr from the server — Start may have walked the
+	// port forward when the requested one was already bound.
+	logger.Info("api server listening", zap.String("addr", srv.Addr()))
+	return srv, nil
+}
