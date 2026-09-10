@@ -116,6 +116,13 @@ type Authenticator struct {
 	rootKeyMu       sync.RWMutex
 	clusterRootKeys map[string]*clusterkeys.ClusterRootKey // clusterPath -> root key
 
+	// API-token signing keys (derived from PSK at join, protected by
+	// apiTokenKeyMu). Domain-separated from the root key; used to sign/verify
+	// API bearer tokens (M2). Derived alongside root+HMAC BEFORE the raw PSK is
+	// zeroed, since DeriveAPITokenKey needs the PSK.
+	apiTokenKeyMu sync.RWMutex
+	apiTokenKeys  map[string]*clusterkeys.APITokenKey // clusterPath -> API-token key
+
 	// Node keys manager for per-cluster keys
 	nodeKeyManager *nodekeys.Manager
 
@@ -336,6 +343,7 @@ func New(opts ...Option) *Authenticator {
 		logger:                zap.NewNop(),
 		hmacKeys:              make(map[string][]byte),
 		clusterRootKeys:       make(map[string]*clusterkeys.ClusterRootKey),
+		apiTokenKeys:          make(map[string]*clusterkeys.APITokenKey),
 		authTopics:            make(map[string]*pubsub.Topic),
 		sessions:              make(map[string]*Session),
 		pendingAuth:           make(map[string]*PendingAuth),
@@ -443,6 +451,13 @@ func (a *Authenticator) SetClusterPSK(clusterPath string, psk []byte) error {
 		return fmt.Errorf("failed to derive HMAC key: %w", err)
 	}
 
+	// Derive the API-token signing key from PSK (M2) — must happen BEFORE the
+	// PSK is zeroed below, since it is a separate HKDF derivation off the PSK.
+	apiTokenKey, err := clusterkeys.DeriveAPITokenKey(psk, clusterPath)
+	if err != nil {
+		return fmt.Errorf("failed to derive API token key: %w", err)
+	}
+
 	// Zero the raw PSK — we no longer need it after deriving keys
 	for i := range psk {
 		psk[i] = 0
@@ -456,7 +471,21 @@ func (a *Authenticator) SetClusterPSK(clusterPath string, psk []byte) error {
 	a.clusterRootKeys[clusterPath] = rootKey
 	a.rootKeyMu.Unlock()
 
+	a.apiTokenKeyMu.Lock()
+	a.apiTokenKeys[clusterPath] = apiTokenKey
+	a.apiTokenKeyMu.Unlock()
+
 	return nil
+}
+
+// GetAPITokenKey returns the API-token signing key for a cluster, or false when
+// this node has not joined that cluster. Used to sign (mint) and verify API
+// bearer tokens offline (M2).
+func (a *Authenticator) GetAPITokenKey(clusterPath string) (*clusterkeys.APITokenKey, bool) {
+	a.apiTokenKeyMu.RLock()
+	defer a.apiTokenKeyMu.RUnlock()
+	key, ok := a.apiTokenKeys[clusterPath]
+	return key, ok
 }
 
 // GetHMACKey returns the derived HMAC key for a cluster's challenge-response protocol.
