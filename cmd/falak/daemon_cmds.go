@@ -105,7 +105,7 @@ Examples:
 	cmd.Flags().StringVar(&f.nodeKeyPath, "node-key", "", "Path to node private key (PEM)")
 	cmd.Flags().BoolVar(&f.forceRejectAuth, "force-reject-auth", false, "Force rejection of all incoming auth announcements (testing)")
 	cmd.Flags().StringVar(&f.pidFile, "pidfile", "", "Path to write the daemon's PID (default: <data-dir>/falak.pid)")
-	cmd.Flags().StringVar(&f.apiListen, "api-listen", ":9090", "API server listen address (gRPC+HTTP multiplexed). Empty or --api-disable to disable.")
+	cmd.Flags().StringVar(&f.apiListen, "api-listen", "127.0.0.1:9090", "API server listen address (gRPC+HTTP multiplexed). Defaults to loopback-only; use 0.0.0.0:9090 to expose it (pair with --api-secure). Empty or --api-disable to disable.")
 	cmd.Flags().BoolVar(&f.apiDisable, "api-disable", false, "Disable the API server entirely (control-plane only)")
 	cmd.Flags().BoolVar(&f.apiSecure, "api-secure", false, "Enable API security: TLS + bearer-token authz + mutation audit. Requires --cluster. Mints a bootstrap-admin token to <data-dir>/bootstrap-admin.token.")
 	cmd.Flags().StringSliceVar(&f.apiTLSSANs, "api-tls-san", nil, "Extra DNS SANs to add to the API server TLS certificate (localhost + loopback IPs are always included). Repeatable.")

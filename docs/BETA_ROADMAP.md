@@ -76,8 +76,10 @@ _Design: [`api-security-m2.md`]. Trust model + operator runbook + smoke test:
 
 - 🔄 **TLS for the API** — `--api-secure` serves TLS via a deterministic x509 CA derived from
   the cluster root key (`node/auth/certs/tls_ca.go`); CA cert published to
-  `<data-dir>/api-ca.pem`. Still **opt-in**, not yet default — TLS-by-default / localhost-only
-  default bind is the remaining step.
+  `<data-dir>/api-ca.pem`. ✅ **Safe default bind**: the API now binds `127.0.0.1` by default
+  (was all-interfaces), and a plaintext bind to a routable address logs a loud WARN — so a
+  stranger cannot reach an unauthenticated `:9090` remotely. TLS itself is still **opt-in**
+  (not auto-on for a loopback bind); auto-TLS is the remaining sub-step.
 - ✅ **Bearer tokens + scopes** — offline-verifiable Ed25519 tokens
   (`node/auth/apitoken`), nested scopes read/deploy/admin, default-deny table with a
   "every registered method classified" test (`api/auth/authz.go`). Mint via

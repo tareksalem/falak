@@ -26,6 +26,16 @@ func startAPIServer(ctx context.Context, n *node.Node, listen string, disable bo
 		return nil, nil
 	}
 
+	// M2 safe default: warn loudly if a plaintext, unauthenticated API is bound
+	// to a routable (non-loopback) address — that is exactly the "stranger owns
+	// :9090" footgun. Secure mode (TLS + token authz) is exempt.
+	if sec == nil && !isLoopbackBind(listen) {
+		logger.Warn("API is bound to a NON-LOOPBACK address WITHOUT security — "+
+			"it is plaintext and unauthenticated, reachable from the network. "+
+			"Bind 127.0.0.1 (default) or enable --api-secure.",
+			zap.String("addr", listen))
+	}
+
 	facade := node.NewAPIFacade(n)
 	svcFacade := node.NewAPIServiceFacade(n)
 
