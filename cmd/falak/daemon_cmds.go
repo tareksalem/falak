@@ -57,9 +57,10 @@ type daemonStartFlags struct {
 	// API security (M2): TLS + bearer-token authz + mutation audit.
 	// Off by default (plaintext, unauthenticated) for the local/dev flow.
 	// Requires --cluster (keys are derived from the cluster PSK).
-	apiSecure       bool
-	apiTLSSANs      []string
-	apiBootstrapTTL time.Duration
+	apiSecure         bool
+	apiSecureExplicit bool // true when --api-secure was set on the CLI (vs. defaulted)
+	apiTLSSANs        []string
+	apiBootstrapTTL   time.Duration
 
 	// Container runtime. The daemon constructs a Podman backend by
 	// default so capsules actually start. Disable for headless /
@@ -83,6 +84,7 @@ Examples:
   falak daemon start --config=falak.cue
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			f.apiSecureExplicit = cmd.Flags().Changed("api-secure")
 			return runDaemon(cmd.Context(), &f)
 		},
 	}
@@ -107,7 +109,7 @@ Examples:
 	cmd.Flags().StringVar(&f.pidFile, "pidfile", "", "Path to write the daemon's PID (default: <data-dir>/falak.pid)")
 	cmd.Flags().StringVar(&f.apiListen, "api-listen", "127.0.0.1:9090", "API server listen address (gRPC+HTTP multiplexed). Defaults to loopback-only; use 0.0.0.0:9090 to expose it (pair with --api-secure). Empty or --api-disable to disable.")
 	cmd.Flags().BoolVar(&f.apiDisable, "api-disable", false, "Disable the API server entirely (control-plane only)")
-	cmd.Flags().BoolVar(&f.apiSecure, "api-secure", false, "Enable API security: TLS + bearer-token authz + mutation audit. Requires --cluster. Mints a bootstrap-admin token to <data-dir>/bootstrap-admin.token.")
+	cmd.Flags().BoolVar(&f.apiSecure, "api-secure", true, "API security (TLS + bearer-token authz + mutation audit), ON by default when --cluster is joined. Mints a bootstrap-admin token to <data-dir>/bootstrap-admin.token and publishes the CA cert so the local CLI auto-connects. Use --api-secure=false for plaintext.")
 	cmd.Flags().StringSliceVar(&f.apiTLSSANs, "api-tls-san", nil, "Extra DNS SANs to add to the API server TLS certificate (localhost + loopback IPs are always included). Repeatable.")
 	cmd.Flags().DurationVar(&f.apiBootstrapTTL, "api-bootstrap-ttl", 0, "Lifetime of the minted bootstrap-admin token. 0 = non-expiring (rotate manually).")
 	cmd.Flags().DurationVar(&f.drainTimeout, "drain-timeout", 3*time.Second, "On SIGTERM/SIGINT, wait this long for the departure broadcast to reach peers before exiting.")
@@ -229,11 +231,18 @@ func runDaemon(ctx context.Context, f *daemonStartFlags) error {
 		zap.String("dataDir", n.DataDir()),
 		zap.Strings("addrs", n.Addrs()))
 
-	// --api-secure requires cluster keys, which are only derived once the
-	// node has joined a cluster. Validate up front so the operator gets a
-	// clear error instead of a post-join key-not-found failure.
+	// Resolve the API security posture. Secure (TLS + token authz + audit) is
+	// the DEFAULT, but it needs cluster keys (derived from the PSK at join), so
+	// it only engages when a --cluster is joined. Without a cluster we cannot
+	// derive keys: an explicit --api-secure is an error; the default silently
+	// downgrades to plaintext on loopback (the safe-default bind still applies).
+	secure := f.apiSecure && f.clusterPath != ""
 	if f.apiSecure && f.clusterPath == "" {
-		return errors.New("--api-secure requires --cluster (TLS + token keys are derived from the cluster PSK)")
+		if f.apiSecureExplicit {
+			return errors.New("--api-secure requires --cluster (TLS + token keys are derived from the cluster PSK)")
+		}
+		logger.Info("API security off: no --cluster joined, serving plaintext on loopback " +
+			"(secure-by-default needs a cluster PSK to derive TLS + token keys)")
 	}
 
 	// API server (gRPC + HTTP on one port). Disabled when --api-disable
@@ -255,11 +264,13 @@ func runDaemon(ctx context.Context, f *daemonStartFlags) error {
 		}
 		if srv != nil {
 			apiSrv = srv
-			registerLocalDaemon(n, srv.Addr(), logger)
+			registerLocalDaemon(n, srv.Addr(), sec, logger)
 		}
 		return nil
 	}
-	if !f.apiSecure {
+	// Plaintext comes up now (before join); secure is deferred until after the
+	// join below, when the cluster keys exist.
+	if !secure {
 		if err := bringUpAPI(nil); err != nil {
 			return err
 		}
@@ -282,7 +293,9 @@ func runDaemon(ctx context.Context, f *daemonStartFlags) error {
 		defer removePidFile(pidPath)
 	}
 
-	// Cluster join, if requested.
+	// Cluster join, if requested. joined tracks success so the secure API
+	// (which needs the PSK-derived keys) only engages on a real join.
+	joined := false
 	if f.clusterPath == "" {
 		// Most operators hit this when their shell variable expansion
 		// silently produced an empty `--cluster=` flag (e.g. `$CLUSTER`
@@ -335,28 +348,38 @@ func runDaemon(ctx context.Context, f *daemonStartFlags) error {
 			cancel()
 			logger.Error("failed to join cluster", zap.Error(err))
 			logger.Info("node will continue running — retry joining manually or restart with correct credentials")
-			if f.apiSecure {
-				// The secure API cannot start without cluster keys. Fail
-				// loudly rather than silently falling back to plaintext.
-				return fmt.Errorf("--api-secure was requested but the cluster join failed; refusing to start the API without TLS + authz")
-			}
 		} else {
 			cancel()
+			joined = true
 			logger.Info("joined cluster", zap.String("cluster", f.clusterPath))
 		}
 	}
 
-	// Secure API comes up here, after the cluster keys have been derived by
-	// the join above. (Plaintext mode already started the API earlier.)
-	if f.apiSecure {
-		if err := bringUpAPI(&apiSecurityConfig{
-			ClusterPath:  f.clusterPath,
-			ClusterDir:   n.DataDir(),
-			ExtraSANs:    f.apiTLSSANs,
-			BootstrapTTL: f.apiBootstrapTTL,
-			AuditLogger:  logger.Named("audit"),
-		}); err != nil {
-			return err
+	// Bring up the secure API now that cluster keys exist (plaintext already
+	// came up earlier). The join can fail even when a cluster was requested, so
+	// the keys may still be absent here.
+	if secure {
+		switch {
+		case joined:
+			if err := bringUpAPI(&apiSecurityConfig{
+				ClusterPath:  f.clusterPath,
+				ClusterDir:   n.DataDir(),
+				ExtraSANs:    f.apiTLSSANs,
+				BootstrapTTL: f.apiBootstrapTTL,
+				AuditLogger:  logger.Named("audit"),
+			}); err != nil {
+				return err
+			}
+		case f.apiSecureExplicit:
+			// Operator explicitly asked for security; never fall back silently.
+			return fmt.Errorf("--api-secure was requested but the cluster join failed; refusing to start the API without TLS + authz")
+		default:
+			// Secure-by-default but the join failed, so no keys: serve plaintext
+			// on loopback rather than leaving the node with no API at all.
+			logger.Warn("cluster join failed — serving plaintext API on loopback (no keys for TLS + token authz)")
+			if err := bringUpAPI(nil); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -479,7 +502,7 @@ func runDaemonFromConfig(ctx context.Context, configPath, schemaDir string, forc
 	}
 	if apiSrv != nil {
 		defer apiSrv.Stop()
-		registerLocalDaemon(n, apiSrv.Addr(), logger)
+		registerLocalDaemon(n, apiSrv.Addr(), nil, logger)
 		defer unregisterLocalDaemon(n.Name(), logger)
 	}
 
@@ -612,12 +635,18 @@ func setupLogger(level string) (*zap.Logger, error) {
 // to the local registry so the CLI can target it with `--node <name>`.
 // Best-effort: a write failure is logged and the daemon keeps running
 // (operators can still reach it via --endpoint).
-func registerLocalDaemon(n *node.Node, apiAddr string, logger *zap.Logger) {
+func registerLocalDaemon(n *node.Node, apiAddr string, sec *apiSecurityConfig, logger *zap.Logger) {
 	entry := internal.DaemonEntry{
 		Name:     n.Name(),
 		Endpoint: internal.DialableEndpoint(apiAddr),
 		PID:      os.Getpid(),
 		DataDir:  n.DataDir(),
+	}
+	if sec != nil {
+		// Paths are deterministic (writeAPICACert / mintBootstrapAdminToken).
+		entry.Secure = true
+		entry.CACertPath = filepath.Join(sec.ClusterDir, "api-ca.pem")
+		entry.TokenPath = filepath.Join(sec.ClusterDir, "bootstrap-admin.token")
 	}
 	if err := internal.RegisterDaemon(entry); err != nil {
 		logger.Warn("could not register daemon for --node targeting",

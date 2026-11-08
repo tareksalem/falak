@@ -29,6 +29,15 @@ type DaemonEntry struct {
 	PID int `json:"pid"`
 	// DataDir is the daemon's data directory, recorded for diagnostics.
 	DataDir string `json:"data_dir,omitempty"`
+	// Secure is true when the daemon serves the API over TLS with bearer-token
+	// authz. The co-located CLI uses CACertPath + TokenPath below to connect.
+	Secure bool `json:"secure,omitempty"`
+	// CACertPath is the cluster TLS CA cert the CLI must trust (set when Secure).
+	CACertPath string `json:"ca_cert_path,omitempty"`
+	// TokenPath is the bootstrap-admin token file the CLI reads to authenticate
+	// (set when Secure). Readable only by the daemon's user (0600), which the
+	// co-located CLI shares.
+	TokenPath string `json:"token_path,omitempty"`
 }
 
 // DaemonsDir returns the directory that holds the local daemon registry,

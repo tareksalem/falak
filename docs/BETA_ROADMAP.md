@@ -74,12 +74,12 @@ default; token auth layered on the existing mTLS interceptors (`api/auth/`)._
 _Design: [`api-security-m2.md`]. Trust model + operator runbook + smoke test:
 [`security-model.md`](security-model.md)._
 
-- 🔄 **TLS for the API** — `--api-secure` serves TLS via a deterministic x509 CA derived from
-  the cluster root key (`node/auth/certs/tls_ca.go`); CA cert published to
-  `<data-dir>/api-ca.pem`. ✅ **Safe default bind**: the API now binds `127.0.0.1` by default
-  (was all-interfaces), and a plaintext bind to a routable address logs a loud WARN — so a
-  stranger cannot reach an unauthenticated `:9090` remotely. TLS itself is still **opt-in**
-  (not auto-on for a loopback bind); auto-TLS is the remaining sub-step.
+- ✅ **TLS + token secure-by-default** — when a cluster is joined the API serves TLS (x509 CA
+  derived from the cluster root key, `node/auth/certs/tls_ca.go`) + bearer-token authz + audit
+  with no flags. The co-located CLI stays zero-config: the daemon records the CA + bootstrap
+  token in the local daemon registry and the CLI auto-reads them. `--api-secure=false` opts
+  out; no `--cluster` serves plaintext on loopback. Safe-default bind (`127.0.0.1`) + WARN on
+  plaintext network exposure also in place. (Config-file daemon path still plaintext — follow-up.)
 - ✅ **Bearer tokens + scopes** — offline-verifiable Ed25519 tokens
   (`node/auth/apitoken`), nested scopes read/deploy/admin, default-deny table with a
   "every registered method classified" test (`api/auth/authz.go`). Mint via

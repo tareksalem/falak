@@ -65,18 +65,25 @@ native gRPC traverse the *same* authn/authz/audit interceptor chain — there is
 no in-process bypass. (Regression-guarded by
 `api/grpc/gateway_authz_test.go`.)
 
-## Posture: secure is opt-in (for now)
+## Posture: secure by default
 
-The daemon defaults to **plaintext + unauthenticated** on `:9090` — the
-local/dev default. This is safe only on a trusted loopback/host. `--api-secure`
-turns on all three of TLS + token authz + audit together; there is no
-half-secured mode, and enabling it on a failed cluster join is a hard error
-(never a silent plaintext fallback).
+When a cluster is joined, the daemon is **secure by default** — TLS + token
+authz + audit are all on, with no extra flags. The co-located `falak` CLI stays
+zero-config: the daemon publishes its CA cert + bootstrap token into the local
+daemon registry, and the CLI reads them automatically for local calls (same
+user/home as the daemon).
 
-> Beta note: TLS-by-default (or localhost-only default bind) is the intended
-> end state. Today the operator must pass `--api-secure` explicitly. The
-> config-file daemon path does not yet wire `--api-secure` (multi-cluster key
-> selection is a follow-up); use the flag-based `falak daemon start`.
+- `--api-secure=false` — opt out to plaintext (loopback only by default).
+- No `--cluster` — there is no PSK to derive keys from, so the API serves
+  plaintext on loopback. An **explicit** `--api-secure` without `--cluster`, or
+  a secure daemon whose cluster join fails, is a hard error — never a silent
+  plaintext fallback. (Default-secure with no cluster just downgrades quietly.)
+
+There is no half-secured mode: TLS + token + audit move together.
+
+> Beta note: the config-file daemon path (`--config`) still serves plaintext —
+> multi-cluster key selection there is a follow-up; use the flag-based
+> `falak daemon start` for the secure default.
 
 ## Audit
 
@@ -88,34 +95,38 @@ documented follow-up.
 
 ## Operator runbook
 
-### 1. Start a secured daemon
+### 1. Start a daemon (secure by default)
 
 ```bash
 falak daemon start \
   --name node1 --port 4001 \
-  --cluster us-east/dc1/prod --psk "$PSK" \
-  --api-listen :9090 \
-  --api-secure \
-  --api-tls-san node1.internal          # extra cert SANs as needed (repeatable)
+  --cluster us-east/dc1/prod --psk "$PSK"
+  # TLS + token + audit are on automatically; add --api-tls-san for extra SANs.
 ```
 
 On startup the daemon writes, under `<data-dir>`:
 
-- `api-ca.pem` — the cluster TLS CA cert (public; pin this in clients)
+- `api-ca.pem` — the cluster TLS CA cert (public)
 - `bootstrap-admin.token` — an admin-scoped bearer token (0600)
 
-and logs a ready-to-run `falak config set-context ... --set-current` line.
+and records both in the local daemon registry.
 
-### 2. Point the CLI at it
+### 2. Use the local CLI — zero config
 
 ```bash
-falak config set-context secure \
-  --endpoint localhost:9090 \
-  --ca-cert  ~/.local/share/falak/node1/api-ca.pem \
-  --token    "$(cat ~/.local/share/falak/node1/bootstrap-admin.token)" \
-  --set-current
+falak node list          # just works: the CLI reads the CA + token from the
+                         # registry and connects over TLS automatically
+```
 
-falak node list          # now authenticated over TLS
+For a **remote** CLI (different host/user), build a context explicitly — copy
+`api-ca.pem` and a token over, then:
+
+```bash
+falak config set-context prod \
+  --endpoint node1.internal:9090 \
+  --ca-cert  ./api-ca.pem \
+  --token    "$(cat ./token)" \
+  --set-current
 ```
 
 ### 3. Mint scoped tokens for others (offline)
@@ -174,13 +185,12 @@ READ=$(falak token create --cluster test/dc1/smoke --psk "$PSK" --subject t --sc
 curl -s --cacert "$DATA/api-ca.pem" -H "Authorization: Bearer $READ" \
   -X POST https://localhost:9190/v1alpha1/capsules -d '{}' -o /dev/null -w "read-mutation: %{http_code}\n"  # expect 403
 
-# 6. CLI over TLS.
-falak config set-context smoke --endpoint localhost:9190 \
-  --ca-cert "$DATA/api-ca.pem" --token "$TOK" --set-current
+# 6. CLI over TLS — zero config (reads CA + token from the local registry).
 falak node list
 
 kill %1
 ```
 
 Expected: CA + token files present; no-token → 401; plaintext refused; admin →
-200; read token on a mutation → 403; `falak node list` returns the node.
+200; read token on a mutation → 403; `falak node list` returns the node with no
+context setup.
