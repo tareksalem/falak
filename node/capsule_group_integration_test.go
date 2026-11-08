@@ -95,6 +95,9 @@ func setup3NodeClusterAndOrbits(t *testing.T, clusterPath string, orbits ...stri
 // 2-member group with depends_on; nodes 2 and 3 must observe the group
 // capsule AND every member via orbit gossip.
 func TestCapsuleGroup_PropagatesAcross3Nodes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const clusterPath = "test/dc1/grp-prop"
 
 	n1, n2, n3 := setup3NodeClusterAndOrbits(t, clusterPath, "data", "public")
@@ -181,6 +184,9 @@ func TestCapsuleGroup_PropagatesAcross3Nodes(t *testing.T) {
 // 3-member group removes every member from every node within the gossip
 // propagation window.
 func TestCapsuleGroup_CascadeDelete_3Node(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const clusterPath = "test/dc1/grp-cascade"
 
 	n1, n2, n3 := setup3NodeClusterAndOrbits(t, clusterPath, "data", "public", "workers")
@@ -238,6 +244,9 @@ func TestCapsuleGroup_CascadeDelete_3Node(t *testing.T) {
 // non-cascade group delete leaves the members running on every node
 // with GroupID cleared.
 func TestCapsuleGroup_NonCascadeDelete_3Node(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const clusterPath = "test/dc1/grp-noncascade"
 
 	n1, n2, n3 := setup3NodeClusterAndOrbits(t, clusterPath, "data", "public")
@@ -1301,7 +1310,7 @@ func newNetFoundationFixture(t *testing.T, identities []netFoundationNode, ttl t
 	for i := range identities {
 		ident := identities[i]
 		reg := endpoints.NewRegistry(
-			endpoints.WithSweepInterval(50*time.Millisecond),
+			endpoints.WithSweepInterval(50 * time.Millisecond),
 		)
 		t.Cleanup(reg.Stop)
 		srv := netdns.NewServer(

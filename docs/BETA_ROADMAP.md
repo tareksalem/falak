@@ -98,9 +98,13 @@ _Goal: reliably green + proven under failure. Ranked here because it proves M0�
 actually hold and stops regressions — the correctness/trust work is worthless if it
 silently rots._
 
-- 🔄 **Green `-race` suite** — ✅ `-short` now skips the 7 slow multi-node SWIM tests (commit
-  60d9e94) so iteration is seconds not ~10min; ⬜ still fix/quarantine the O1 node-integration
-  flake and document the live-socket Podman test as skip-without-socket.
+- ✅ **Green `-race` suite (fast lane)** — `-short` now skips ALL slow multi-node gossip
+  integration tests: the original 7 SWIM tests (60d9e94) plus 9 more real-node gossip tests
+  that were missing the `testing.Short()` guard and were the source of the intermittent
+  `-short -race` flake (capsule-group ×3, capsule lifecycle/withdrawal ×2, election ×3, metrics
+  gossip ×1). Live-socket Podman tests already skip cleanly via `skipIfNoPodman`. The full
+  (non-`-short`) suite still runs everything; ⬜ harden those gossip tests so the full lane is
+  also reliably green (chaos/soak below drives that).
 - ⬜ **Chaos / soak** — kill-node loop, partition, disk-full, socket-loss harness. (Every
   bug this session — O15/O16/O19 — was found by hand; automate that.)
 - ⬜ **Upgrade test** — rolling daemon upgrade + capsule-store schema migration end to end.

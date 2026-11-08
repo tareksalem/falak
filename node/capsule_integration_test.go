@@ -39,6 +39,9 @@ func waitForCapsule(t *testing.T, n *Node, name string, timeout time.Duration) *
 // TestCapsuleLifecycle_3Node tests capsule creation and propagation across a 3-node cluster.
 // Node1 creates a capsule; nodes 2 and 3 should receive it via orbit PubSub.
 func TestCapsuleLifecycle_3Node(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const clusterPath = "test/dc1/capsule-3node"
 
 	n1 := testNode(t, "cap-n1", 0)
@@ -117,6 +120,9 @@ func TestCapsuleLifecycle_3Node(t *testing.T) {
 
 // TestCapsuleWithdrawal_3Node tests that capsule deletion propagates across the cluster.
 func TestCapsuleWithdrawal_3Node(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const clusterPath = "test/dc1/capsule-withdraw"
 
 	n1 := testNode(t, "w-n1", 0)

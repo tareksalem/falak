@@ -51,6 +51,9 @@ func TestMetrics_LocalSamplingFlows(t *testing.T) {
 // in the same cluster see each other's resource snapshots in their
 // peer_latest tables within a few sampling intervals.
 func TestMetrics_GossipPropagatesAcross3Nodes(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const cluster = "test/dc1/metrics-gossip"
 
 	n1 := testNode(t, "mg1", 0)
