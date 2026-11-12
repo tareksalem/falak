@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -80,6 +82,28 @@ const defaultPlacementRetryCap = 3
 // Configurable via WithCapsuleHandlerDeleteStopGrace.
 const defaultDeleteStopGrace = 10 * time.Second
 
+// O18 reconcile backstop defaults. The backstop periodically re-announces
+// the status of every capsule this node holds a binding for, so a partition
+// that heals while the control orbit is quiescent still re-runs the
+// epoch-aware MergeReplica comparator on peers and resolves a double-win.
+// See .claude/plans/o18-reconcile-backstop.md.
+const (
+	// defaultReconcileInterval matches node/sync DefaultSyncInterval so the
+	// binding backstop runs on the same anti-entropy cadence. A
+	// non-positive interval disables the backstop entirely.
+	defaultReconcileInterval = 90 * time.Second
+
+	// defaultReconcileBatchSize bounds how many held capsules are
+	// re-announced per tick (round-robin via a cursor), so a large capsule
+	// set spreads across ticks instead of bursting in one re-announce storm.
+	defaultReconcileBatchSize = 32
+
+	// defaultReconcileJitter is the maximum uniform random delay applied
+	// before each tick runs, desynchronising peers so the cluster does not
+	// re-announce in lockstep.
+	defaultReconcileJitter = 15 * time.Second
+)
+
 // placementFailedEntry holds the per-group bookkeeping the capsule
 // handler retains while it accumulates rollback rounds and after it
 // gives up on a same-node group placement. The 10.17 recovery path
@@ -152,7 +176,7 @@ type CapsuleHandler struct {
 	// by placementRetryCap; on reaching the cap the handler emits a
 	// terminal GroupClaimFailed and stops re-electing. The map is
 	// keyed by group capsule ID and is protected by mu.
-	placementRetries map[capsule.CapsuleID]int
+	placementRetries  map[capsule.CapsuleID]int
 	placementRetryCap int
 
 	// placementFailedGroups records same-node groups that exhausted
@@ -172,6 +196,17 @@ type CapsuleHandler struct {
 	// when stopping a deleted capsule's local container. Default
 	// defaultDeleteStopGrace.
 	deleteStopGrace time.Duration
+
+	// O18 reconcile backstop (see .claude/plans/o18-reconcile-backstop.md).
+	// reconcileInterval is the cadence; <=0 disables the backstop.
+	// reconcileBatchSize bounds capsules re-announced per tick.
+	// reconcileJitter is the max random pre-tick delay (desync).
+	// reconcileCursor is the round-robin position across the held set,
+	// protected by mu.
+	reconcileInterval  time.Duration
+	reconcileBatchSize int
+	reconcileJitter    time.Duration
+	reconcileCursor    int
 
 	// pendingReaps holds the per-member cancel functions for in-flight
 	// orphan reap timers. Indexed by member capsule ID. Protected by mu.
@@ -342,6 +377,39 @@ func WithCapsuleHandlerDeleteStopGrace(d time.Duration) CapsuleHandlerOption {
 	}
 }
 
+// WithCapsuleHandlerReconcileInterval sets the cadence of the O18 binding
+// reconcile backstop. A non-positive value DISABLES the backstop (the
+// gossip-ingest primary detection still runs). Defaults to
+// defaultReconcileInterval.
+func WithCapsuleHandlerReconcileInterval(d time.Duration) CapsuleHandlerOption {
+	return func(h *CapsuleHandler) {
+		h.reconcileInterval = d
+	}
+}
+
+// WithCapsuleHandlerReconcileBatchSize bounds how many held capsules the
+// backstop re-announces per tick. Non-positive values are ignored and the
+// default (defaultReconcileBatchSize) is kept.
+func WithCapsuleHandlerReconcileBatchSize(n int) CapsuleHandlerOption {
+	return func(h *CapsuleHandler) {
+		if n > 0 {
+			h.reconcileBatchSize = n
+		}
+	}
+}
+
+// WithCapsuleHandlerReconcileJitter sets the maximum random delay applied
+// before each backstop tick runs, desynchronising peers. Zero is allowed
+// (no jitter — deterministic, useful in tests); negative values are ignored
+// and the default (defaultReconcileJitter) is kept.
+func WithCapsuleHandlerReconcileJitter(d time.Duration) CapsuleHandlerOption {
+	return func(h *CapsuleHandler) {
+		if d >= 0 {
+			h.reconcileJitter = d
+		}
+	}
+}
+
 // NewCapsuleHandler creates a new capsule handler with an owned capsule manager.
 // The manager is created internally and its event handler is wired to the handler's
 // onManagerEvent method, which bridges capsule events to the node event bus AND
@@ -358,6 +426,9 @@ func NewCapsuleHandler(manager *capsule.Manager, opts ...CapsuleHandlerOption) *
 		placementFailedGroups: make(map[capsule.CapsuleID]placementFailedEntry),
 		orphanGrace:           defaultOrphanGrace,
 		deleteStopGrace:       defaultDeleteStopGrace,
+		reconcileInterval:     defaultReconcileInterval,
+		reconcileBatchSize:    defaultReconcileBatchSize,
+		reconcileJitter:       defaultReconcileJitter,
 		logger:                zap.NewNop(),
 	}
 	for _, opt := range opts {
@@ -415,10 +486,14 @@ func (h *CapsuleHandler) HasPlacementFailedEntry(id capsule.CapsuleID) bool {
 func (h *CapsuleHandler) Start(ctx context.Context) {
 	h.ctx, h.cancel = context.WithCancel(ctx)
 
-	h.wg.Add(14)
+	h.wg.Add(15)
 	go func() {
 		defer h.wg.Done()
 		h.handleClusterJoined(h.ctx)
+	}()
+	go func() {
+		defer h.wg.Done()
+		h.bindingReconcileLoop(h.ctx)
 	}()
 	go func() {
 		defer h.wg.Done()
@@ -2312,6 +2387,157 @@ func (h *CapsuleHandler) stopLocalReplicas(c *capsule.Capsule) {
 // with "not joined". Auto-join the orbit here on first announce so
 // operators don't have to pre-declare an `orbits:` list in the daemon
 // config just to create a capsule.
+// bindingReconcileLoop is the O18 reconcile backstop. On a low-frequency
+// jittered cadence it re-announces the status of every capsule this node
+// holds a binding for, so a partition that heals while the capsule control
+// orbit is quiescent still re-runs the epoch-aware MergeReplica comparator
+// on peers and resolves a double-win. It reuses the exact gossip-ingest
+// status seam, so the backstop and the primary detection can never disagree.
+//
+// A non-positive reconcileInterval disables the backstop (primary ingest
+// detection still runs). The loop is context-bound and WaitGroup-tracked;
+// Stop cancels ctx and the loop exits at the next select.
+func (h *CapsuleHandler) bindingReconcileLoop(ctx context.Context) {
+	if h.reconcileInterval <= 0 {
+		h.logger.Debug("O18 reconcile backstop disabled (interval<=0)")
+		return
+	}
+
+	ticker := time.NewTicker(h.reconcileInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			// Jitter before running so peers do not re-announce in lockstep.
+			if !h.sleepJitter(ctx) {
+				return
+			}
+			h.reconcileBindings(ctx)
+		}
+	}
+}
+
+// sleepJitter waits a uniform random delay in [0, reconcileJitter) unless the
+// context is cancelled first. Returns false if the context was cancelled
+// (caller should exit). A zero jitter returns immediately.
+func (h *CapsuleHandler) sleepJitter(ctx context.Context) bool {
+	if h.reconcileJitter <= 0 {
+		return ctx.Err() == nil
+	}
+	d := time.Duration(rand.Int63n(int64(h.reconcileJitter)))
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// reconcileBindings selects the next batch of capsules this node holds a
+// binding for and re-announces each one's status onto the control orbit. The
+// re-announce carries the frozen ReplicaState tuples; every receiver runs the
+// same onOrbitMessage "status" -> MergeReplica path as the primary detection.
+func (h *CapsuleHandler) reconcileBindings(ctx context.Context) {
+	batch := h.selectReconcileBatch(h.manager.ListSnapshot())
+	if len(batch) == 0 {
+		return
+	}
+	for _, c := range batch {
+		if ctx.Err() != nil {
+			return
+		}
+		h.reannounceStatus(ctx, c)
+	}
+	h.logger.Debug("O18 reconcile backstop: re-announced held bindings",
+		zap.Int("count", len(batch)))
+}
+
+// selectReconcileBatch filters caps to the ones this node holds a binding for
+// (a replica whose NodeID is this node), orders them deterministically by ID,
+// and returns up to reconcileBatchSize of them starting at the round-robin
+// cursor, advancing the cursor so successive ticks sweep the whole held set.
+// Winner-only (holder==self) is the minimal correct set: the winner's frozen
+// tuple is what supersedes a stale loser; a loser re-announcing its own stale
+// tuple would just be rejected on the older epoch.
+func (h *CapsuleHandler) selectReconcileBatch(caps []*capsule.Capsule) []*capsule.Capsule {
+	held := make([]*capsule.Capsule, 0, len(caps))
+	for _, c := range caps {
+		if c == nil {
+			continue
+		}
+		for _, r := range c.Replicas {
+			if r.NodeID == h.nodeID {
+				held = append(held, c)
+				break
+			}
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+
+	// Deterministic order so the cursor sweeps a stable sequence even as the
+	// underlying map iteration order varies tick to tick.
+	sort.Slice(held, func(i, j int) bool {
+		return held[i].ID.String() < held[j].ID.String()
+	})
+
+	n := h.reconcileBatchSize
+	if n <= 0 || n > len(held) {
+		n = len(held)
+	}
+
+	h.mu.Lock()
+	start := h.reconcileCursor
+	if start < 0 || start >= len(held) {
+		start = 0
+	}
+	batch := make([]*capsule.Capsule, 0, n)
+	for i := 0; i < n; i++ {
+		batch = append(batch, held[(start+i)%len(held)])
+	}
+	h.reconcileCursor = (start + n) % len(held)
+	h.mu.Unlock()
+
+	return batch
+}
+
+// reannounceStatus re-publishes a capsule's current status (with its frozen
+// ReplicaState tuples) onto the cluster control orbit. Mirrors
+// announceCapsule's announcer lookup and defensive control-plane join.
+func (h *CapsuleHandler) reannounceStatus(_ context.Context, c *capsule.Capsule) {
+	h.mu.RLock()
+	ann, ok := h.announcers[c.ClusterID]
+	orbitMgr := h.orbits[c.ClusterID]
+	h.mu.RUnlock()
+	if !ok {
+		return
+	}
+
+	if orbitMgr != nil && !orbitMgr.IsJoined(orbit.CapsuleControlOrbit) {
+		if err := orbitMgr.Join(h.ctx, orbit.CapsuleControlOrbit); err != nil {
+			h.logger.Debug("reconcile backstop: failed to join control plane",
+				zap.String("cluster", c.ClusterID),
+				zap.String("capsule_id", c.ID.String()),
+				zap.Error(err))
+			return
+		}
+	}
+
+	pubCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ann.UpdateStatusOn(pubCtx, c, orbit.CapsuleControlOrbit); err != nil {
+		h.logger.Debug("reconcile backstop: failed to re-announce status",
+			zap.String("capsule_id", c.ID.String()),
+			zap.Error(err))
+	}
+}
+
 func (h *CapsuleHandler) announceCapsule(c *capsule.Capsule) {
 	// Serialize from a race-safe snapshot, not the live event pointer. The
 	// manager emits events carrying the LIVE *Capsule; the announce path

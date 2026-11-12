@@ -57,9 +57,11 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   epoch leads the binding comparator; frozen at win, mirrored identically, detected via
   epoch-aware `MergeReplica`, resolved via the O14c yield (loser stops through the O2
   ignore-set). Group-claim epoch fast-follow landed too. **DONE + code-review-hardened**
-  (6 findings resolved), unit-tested. ⬜ Remaining: the `node/sync` periodic reconcile
-  **backstop** (for the rare no-fresh-gossip heal) + its heal-storm batching. Plan:
-  `o18-binding-epoch.md`.
+  (6 findings resolved), unit-tested. ✅ Reconcile **backstop** landed: a low-frequency
+  jittered, batched loop in `CapsuleHandler` re-announces held bindings through the same
+  status→`MergeReplica` seam, so a quiescent post-heal mesh still resolves a double-win
+  (primary + backstop share one comparator → cannot disagree). Plans:
+  `o18-binding-epoch.md`, `o18-reconcile-backstop.md`.
 - ✅ **Reservation-aware gravity** (commit a579d82). `node/reservation.Tracker` reserves the
   capsule's requested CPU/mem on local ElectionWon, releases on Running (double-count guard)
   + terminal outcomes, TTL backstop; provider subtracts live reservations from free headroom
