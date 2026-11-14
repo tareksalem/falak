@@ -293,6 +293,30 @@ func (s *Store) EvictOverCap(capsuleID string, maxPerCapsule int) ([]Record, err
 	return evicted, nil
 }
 
+// ListCapsuleIDs returns the distinct capsule IDs that currently have at
+// least one snapshot record. The GC over-cap pass uses it to enumerate
+// capsules without materialising every record.
+func (s *Store) ListCapsuleIDs() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT DISTINCT capsule_id FROM snapshots`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 // SnapshotPath returns the on-disk path for a snapshot.
 func (s *Store) SnapshotPath(capsuleID, tag string) string {
 	return filepath.Join(s.dir, capsuleID, tag)

@@ -66,7 +66,12 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   capsule's requested CPU/mem on local ElectionWon, releases on Running (double-count guard)
   + terminal outcomes, TTL backstop; provider subtracts live reservations from free headroom
   at the gravity read seam. Stops the burst-herding onto one node.
-- ⬜ Snapshot GC/TTL + `MaxPerCapsule` eviction + standby-pin: add explicit tests + a live check.
+- 🔄 Snapshot GC/TTL + `MaxPerCapsule` eviction + standby-pin. ✅ The store's eviction
+  primitives (`EvictExpired`, `EvictOverCap`, pinned-standby protection) are now driven by
+  a periodic `snapshot.Collector` wired into the node (TTL sweep + per-capsule cap trim +
+  on-disk archive reclamation; in-use/pinned protected). Previously dead code — nothing
+  called them, so snapshots grew unbounded. Unit-tested (GC sweep, over-cap, protection,
+  start/stop). ⬜ Remaining: a live check on a real daemon (disk actually bounded over time).
 - ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M3 too.
 - ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
 

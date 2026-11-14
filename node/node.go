@@ -196,6 +196,7 @@ type Node struct {
 
 	// Snapshot store + discovery (created alongside runtime handler).
 	snapshotStore     *snapshot.Store
+	snapshotGC        *snapshot.Collector
 	snapshotDiscovery *snapshot.Discovery
 	// Snapshot replication mesh (O11 HA fast-restart). Created on first
 	// cluster join (needs the cluster-scoped gossip topic). nil on
@@ -836,6 +837,9 @@ func (n *Node) cleanup() {
 	}
 	if n.phonebookSubscriber != nil {
 		n.phonebookSubscriber.Stop()
+	}
+	if n.snapshotGC != nil {
+		n.snapshotGC.Stop()
 	}
 	if n.snapshotStore != nil {
 		n.snapshotStore.Close()
@@ -1606,6 +1610,14 @@ func (n *Node) initializeSnapshotStore() error {
 	// Transfer server: handles incoming snapshot pull requests.
 	snapshot.NewTransferServer(n.host, store,
 		snapshot.WithTransferServerLogger(n.logger.Named("snapshot.transfer")))
+
+	// Periodic GC: reclaims TTL-expired snapshots and trims each capsule to
+	// the per-capsule cap, deleting the on-disk archives. Without this the
+	// store's eviction primitives never run and snapshots grow unbounded.
+	// In-use and pinned-standby copies are protected by the eviction queries.
+	n.snapshotGC = snapshot.NewCollector(store,
+		snapshot.WithGCLogger(n.logger.Named("snapshot.gc")))
+	n.snapshotGC.Start(n.ctx)
 
 	n.logger.Debug("snapshot store initialized",
 		zap.String("dir", snapDir),
