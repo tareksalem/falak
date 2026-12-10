@@ -7,13 +7,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
 	"github.com/multiformats/go-multiaddr"
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -792,6 +792,14 @@ func (m *Monitor) quarantineCheckLoop() {
 						zap.String("nodeId", nodeID),
 						zap.String("cluster", m.clusterPath))
 				}
+				// Arm a removal tombstone so anti-entropy sync / gossip from a
+				// peer that has not yet removed this dead node cannot resurrect
+				// it as a ghost. This is the authoritative death path (SWIM
+				// quarantine-timeout, which also reaps departed nodes), so it
+				// is correct to suppress re-adds; the heuristic evictions
+				// (connection-failure, multiaddr-collision) deliberately do NOT
+				// tombstone, so a live-but-unreachable node is never suppressed.
+				m.phonebook.Tombstone(nodeID, m.clusterPath)
 			}
 		}
 	}

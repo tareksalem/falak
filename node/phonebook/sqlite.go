@@ -5,24 +5,59 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 )
 
+// DefaultTombstoneGrace is how long a removed node is suppressed from
+// re-insertion via sync/gossip. Sized at ~2x the SWIM removal-convergence
+// tail so every peer has independently removed the dead node before the
+// tombstone lifts, without blocking a real rejoin (which clears it early).
+const DefaultTombstoneGrace = 30 * time.Second
+
 // Phonebook implements IPhonebook using SQLite.
 type Phonebook struct {
 	db *sql.DB
+
+	// Removal tombstones (ghost-node suppression). In-memory and
+	// node-local: a restart drops them, which is correct — a restarted node
+	// re-learns the cluster through authenticated join, not stale local
+	// state. Keyed by tombstoneKey(cluster, node) -> local expiry deadline.
+	tombMu    sync.Mutex
+	tombs     map[string]time.Time
+	tombGrace time.Duration
+}
+
+// Option configures a Phonebook at Open time.
+type Option func(*Phonebook)
+
+// WithTombstoneGrace overrides how long a removed node is suppressed from
+// re-insertion. Non-positive values are ignored (default kept).
+func WithTombstoneGrace(d time.Duration) Option {
+	return func(p *Phonebook) {
+		if d > 0 {
+			p.tombGrace = d
+		}
+	}
 }
 
 // Open creates or opens a SQLite phonebook at the given path.
-func Open(path string) (*Phonebook, error) {
+func Open(path string, opts ...Option) (*Phonebook, error) {
 	db, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_synchronous=NORMAL")
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	pb := &Phonebook{db: db}
+	pb := &Phonebook{
+		db:        db,
+		tombs:     make(map[string]time.Time),
+		tombGrace: DefaultTombstoneGrace,
+	}
+	for _, opt := range opts {
+		opt(pb)
+	}
 
 	if err := pb.migrate(); err != nil {
 		db.Close()
@@ -30,6 +65,46 @@ func Open(path string) (*Phonebook, error) {
 	}
 
 	return pb, nil
+}
+
+// tombstoneKey builds the (cluster, node) tombstone map key. The NUL
+// separator cannot appear in either field, so the key is unambiguous.
+func tombstoneKey(clusterPath, nodeID string) string {
+	return clusterPath + "\x00" + nodeID
+}
+
+// Tombstone marks a node as authoritatively removed, suppressing re-insertion
+// via Add for the grace window. Idempotent; a fresh call re-extends the window.
+func (p *Phonebook) Tombstone(nodeID string, clusterPath string) {
+	p.tombMu.Lock()
+	p.tombs[tombstoneKey(clusterPath, nodeID)] = time.Now().Add(p.tombGrace)
+	p.tombMu.Unlock()
+}
+
+// ClearTombstone lifts a node's removal tombstone so a legitimate rejoin is
+// admitted immediately. Called on the authenticated re-admit / fan-out push
+// path. No-op if none is set.
+func (p *Phonebook) ClearTombstone(nodeID string, clusterPath string) {
+	p.tombMu.Lock()
+	delete(p.tombs, tombstoneKey(clusterPath, nodeID))
+	p.tombMu.Unlock()
+}
+
+// isTombstoned reports whether a node is under an active (unexpired) removal
+// tombstone, sweeping the entry if it has expired.
+func (p *Phonebook) isTombstoned(nodeID string, clusterPath string) bool {
+	key := tombstoneKey(clusterPath, nodeID)
+	p.tombMu.Lock()
+	defer p.tombMu.Unlock()
+	deadline, ok := p.tombs[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(deadline) {
+		delete(p.tombs, key) // expired: sweep lazily
+		return false
+	}
+	return true
 }
 
 // migrate creates the schema if it doesn't exist.
@@ -165,6 +240,15 @@ func (p *Phonebook) GetBestPeers(clusterPath string, limit int) ([]*Entry, error
 
 // Add inserts a new entry.
 func (p *Phonebook) Add(entry *Entry) error {
+	// Ghost-node suppression: refuse to re-insert a node that was
+	// authoritatively removed within the grace window. Add is the insert path
+	// for ALL re-add callers (sync processMember, Layer-1 push, gossip-announce
+	// subscriber), so gating here closes every resurrection vector at once. A
+	// legitimate rejoin clears the tombstone first, so this never blocks it.
+	if p.isTombstoned(entry.NodeID, entry.ClusterPath) {
+		return ErrNodeTombstoned
+	}
+
 	addrsJSON, err := json.Marshal(entry.Addresses)
 	if err != nil {
 		return fmt.Errorf("failed to marshal addresses: %w", err)

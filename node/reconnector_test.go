@@ -164,6 +164,8 @@ func (p *fakePhonebook) GetBestPeers(string, int) ([]*phonebook.Entry, error) {
 func (p *fakePhonebook) Add(*phonebook.Entry) error                        { return nil }
 func (p *fakePhonebook) Update(*phonebook.Entry) error                     { return nil }
 func (p *fakePhonebook) Remove(string, string) error                       { return nil }
+func (p *fakePhonebook) Tombstone(string, string)                          {}
+func (p *fakePhonebook) ClearTombstone(string, string)                     {}
 func (p *fakePhonebook) RemoveAllForNode(string) error                     { return nil }
 func (p *fakePhonebook) RecordConnectionAttempt(string, string, bool) error { return nil }
 func (p *fakePhonebook) RecordDisconnect(string, string) error             { return nil }

@@ -80,7 +80,20 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   **(cluster, peer)** (`node/sync/syncer.go`); this also closes a latent cross-peer clock-skew
   drop. Deterministic regression test (`lastsync_test.go`) fails on the old keying, passes on the
   fix. ⬜ Remaining: confirm the slow 3/5/10-node integration lane is reliably green over repeats.
-- ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
+- 🔄 Ghost-node churn. ✅ Fixed anti-entropy **resurrection**: after a node SWIM-removed a
+  dead peer, a lagging peer re-gossiped it and every `phonebook.Add` path (sync
+  `processMember`, Layer-1 push, gossip-announce subscriber) re-inserted it (the
+  `TestTenNodeCluster` "expected 7 got 8" flake). Fixed with a phonebook removal **tombstone**:
+  armed at the authoritative death-removal site (`health/monitor.go` quarantine-timeout),
+  `Add` refuses a tombstoned re-insert for a grace window; a legitimate rejoin clears it via
+  the fan-out push (non-voucher peers) and `MemberAdmitted` (voucher). Heuristic evictions
+  (connection-failure, multiaddr-collision) deliberately do NOT tombstone, so a transiently
+  unreachable live node is never suppressed. Also preserved locally-derived SWIM status in the
+  syncer's delta-update (was overwriting it, delaying a dying node's own removal). Architect-
+  reviewed (REDESIGN → approved shape); deterministic regression tests fail without the fix.
+  Plan: `ghost-node-tombstone.md`. ⬜ Remaining: the restart-with-new-key case (old identity
+  is now SWIM-killed and tombstone-suppressed, so it no longer resurrects; faster eviction /
+  identity persistence still a nice-to-have).
 
 ## M2 — Security baseline  ← **beta blocker**  (🔄 built; live smoke test pending)
 _Goal: a stranger exposing `:9090` is not instantly owned. Architecture: TLS on the API by

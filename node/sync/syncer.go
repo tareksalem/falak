@@ -3,6 +3,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"sync"
@@ -512,6 +513,13 @@ func (s *Syncer) memberAdmittedLoop(ch <-chan events.Event) {
 				continue
 			}
 
+			// A freshly (re-)admitted node is authoritatively alive: lift any
+			// removal tombstone on the voucher so its own phonebook accepts the
+			// member immediately. Non-voucher peers clear theirs on the Layer-1
+			// fan-out push (handlePushStream), which is the signal that reaches
+			// them — MemberAdmitted is published only on this voucher's bus.
+			s.phonebook.ClearTombstone(evt.NewMember.NodeID, evt.ClusterPath)
+
 			// Re-arm the burst so the voucher's own anti-entropy keeps the
 			// backstop warm even if the fan-out below partially fails.
 			s.StartPeriodicSync(evt.ClusterPath)
@@ -843,10 +851,43 @@ func (s *Syncer) processMember(clusterPath string, member *syncpb.MemberInfo) (b
 	}
 
 	if exists {
+		// Preserve locally-derived fields the sync payload must not clobber.
+		// Critical for Status: a stale "active" sync must NOT flip a locally
+		// Quarantined/Failed/Suspected peer back to Active — that would reset
+		// its SWIM state and delay its own quarantine-timeout removal, widening
+		// the window in which other peers can resurrect it. Mirrors the
+		// gossip-announce subscriber (phonebook subscriber.addOrUpdateEntry),
+		// which already preserves these.
+		if cur, err := s.phonebook.Get(member.NodeId, clusterPath); err == nil && cur != nil {
+			entry.Status = cur.Status
+			entry.FirstSeen = cur.FirstSeen
+			entry.ReliabilityScore = cur.ReliabilityScore
+			entry.LastProbeTime = cur.LastProbeTime
+			entry.LastProbeSuccess = cur.LastProbeSuccess
+			entry.ConnectionAttempts = cur.ConnectionAttempts
+			entry.ConnectionSuccess = cur.ConnectionSuccess
+			entry.SuccessRate = cur.SuccessRate
+			entry.ConsecutiveFails = cur.ConsecutiveFails
+			entry.LastConnected = cur.LastConnected
+			entry.IsConnected = cur.IsConnected
+		}
 		return false, s.phonebook.Update(entry)
 	}
 
-	return true, s.phonebook.Add(entry)
+	// New member: Add may refuse with ErrNodeTombstoned if this node was
+	// authoritatively removed within the grace window (ghost-node
+	// suppression). Treat that as a benign skip — not a storage failure — so
+	// the sync completes and the dead node is not resurrected.
+	if err := s.phonebook.Add(entry); err != nil {
+		if errors.Is(err, phonebook.ErrNodeTombstoned) {
+			s.logger.Debug("skipped re-adding tombstoned node from sync",
+				zap.String("nodeId", member.NodeId),
+				zap.String("cluster", clusterPath))
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // handleSyncStream handles incoming sync requests.

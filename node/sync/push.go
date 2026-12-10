@@ -242,6 +242,14 @@ func (s *Syncer) handlePushStream(stream network.Stream) {
 		return
 	}
 
+	// A Layer-1 fan-out push is the voucher re-broadcasting a FRESH admission
+	// (reverse of bulk anti-entropy, which may carry stale dead entries). It is
+	// therefore authoritative evidence the member is alive: lift any removal
+	// tombstone BEFORE the insert so a legitimately-rejoining node is admitted
+	// here instead of being suppressed as a ghost. This is the clear-path that
+	// reaches non-voucher peers (MemberAdmitted is voucher-local).
+	s.phonebook.ClearTombstone(push.Member.NodeId, push.ClusterPath)
+
 	// Insert via the existing idempotent path (Exists→Update else Add).
 	added, err := s.processMember(push.ClusterPath, push.Member)
 	if err != nil {

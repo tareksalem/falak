@@ -87,6 +87,8 @@ func (s *stubPhonebook) GetByNode(string) ([]*phonebook.Entry, error)         { 
 func (s *stubPhonebook) Add(*phonebook.Entry) error                           { return nil }
 func (s *stubPhonebook) Update(*phonebook.Entry) error                        { return nil }
 func (s *stubPhonebook) Remove(string, string) error                          { return nil }
+func (s *stubPhonebook) Tombstone(string, string)                             {}
+func (s *stubPhonebook) ClearTombstone(string, string)                        {}
 func (s *stubPhonebook) RemoveAllForNode(string) error                        { return nil }
 func (s *stubPhonebook) RecordConnectionAttempt(string, string, bool) error   { return nil }
 func (s *stubPhonebook) RecordDisconnect(string, string) error                { return nil }

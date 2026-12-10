@@ -2,8 +2,18 @@
 package phonebook
 
 import (
+	"errors"
 	"time"
 )
+
+// ErrNodeTombstoned is returned by Add when a node is under an active removal
+// tombstone: it was authoritatively removed (SWIM death / departed cleanup)
+// within the grace window, so re-adding it from anti-entropy sync or gossip
+// would resurrect a ghost. Callers treat this as a benign skip, not a failure.
+// A legitimate rejoin clears the tombstone first (via ClearTombstone on the
+// authenticated re-admit / fan-out push path), so this never blocks real
+// rejoin.
+var ErrNodeTombstoned = errors.New("phonebook: node is tombstoned")
 
 // NodeStatus represents the health status of a node.
 type NodeStatus string
@@ -35,12 +45,12 @@ type nodeStatusEnum struct{}
 // NodeStatusEnum provides access to NodeStatus values.
 var NodeStatusEnum nodeStatusEnum
 
-func (nodeStatusEnum) Active() NodeStatus       { return nodeStatusActive }
-func (nodeStatusEnum) Suspected() NodeStatus    { return nodeStatusSuspected }
-func (nodeStatusEnum) Quarantined() NodeStatus  { return nodeStatusQuarantined }
-func (nodeStatusEnum) Failed() NodeStatus       { return nodeStatusFailed }
-func (nodeStatusEnum) Departed() NodeStatus     { return nodeStatusDeparted }
-func (nodeStatusEnum) PendingAuth() NodeStatus  { return nodeStatusPendingAuth }
+func (nodeStatusEnum) Active() NodeStatus      { return nodeStatusActive }
+func (nodeStatusEnum) Suspected() NodeStatus   { return nodeStatusSuspected }
+func (nodeStatusEnum) Quarantined() NodeStatus { return nodeStatusQuarantined }
+func (nodeStatusEnum) Failed() NodeStatus      { return nodeStatusFailed }
+func (nodeStatusEnum) Departed() NodeStatus    { return nodeStatusDeparted }
+func (nodeStatusEnum) PendingAuth() NodeStatus { return nodeStatusPendingAuth }
 
 // Entry represents a known peer in a specific cluster.
 type Entry struct {
@@ -112,6 +122,13 @@ type IPhonebook interface {
 	Update(entry *Entry) error
 	Remove(nodeID string, clusterPath string) error
 	RemoveAllForNode(nodeID string) error
+
+	// Removal tombstones (ghost-node suppression). Tombstone marks a node as
+	// authoritatively removed so Add refuses to re-insert it (returns
+	// ErrNodeTombstoned) for the grace window; ClearTombstone lifts it on a
+	// legitimate rejoin. See ErrNodeTombstoned.
+	Tombstone(nodeID string, clusterPath string)
+	ClearTombstone(nodeID string, clusterPath string)
 
 	// Connection tracking
 	RecordConnectionAttempt(nodeID string, clusterPath string, success bool) error

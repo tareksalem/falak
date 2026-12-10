@@ -17,7 +17,7 @@ type Subscriber struct {
 	phonebook IPhonebook
 	eventBus  events.Bus
 	logger    *zap.Logger
-	selfID    string // optional — when an announcement targets self, skip PendingAuth
+	selfID    string          // optional — when an announcement targets self, skip PendingAuth
 	parentCtx context.Context // Set via WithContext option
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -281,9 +281,19 @@ func (s *Subscriber) addOrUpdateEntry(nodeID, clusterPath string, addresses []st
 		}
 	} else {
 		if err := s.phonebook.Add(entry); err != nil {
-			s.logger.Error("failed to add phonebook entry",
-				zap.String("nodeId", nodeID),
-				zap.Error(err))
+			if errors.Is(err, ErrNodeTombstoned) {
+				// Gossip-announce re-add of a node authoritatively removed
+				// within the grace window: suppress it so a stale announcement
+				// cannot resurrect a ghost. A real rejoin clears the tombstone
+				// on the auth/push path first.
+				s.logger.Debug("skipped re-adding tombstoned node from announcement",
+					zap.String("nodeId", nodeID),
+					zap.String("cluster", clusterPath))
+			} else {
+				s.logger.Error("failed to add phonebook entry",
+					zap.String("nodeId", nodeID),
+					zap.Error(err))
+			}
 		}
 	}
 
