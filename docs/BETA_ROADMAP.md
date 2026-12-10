@@ -72,7 +72,14 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   on-disk archive reclamation; in-use/pinned protected). Previously dead code — nothing
   called them, so snapshots grew unbounded. Unit-tested (GC sweep, over-cap, protection,
   start/stop). ⬜ Remaining: a live check on a real daemon (disk actually bounded over time).
-- ⬜ De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`) — see M3 too.
+- 🔄 De-flake / root-cause **O1** phonebook convergence (`expected N got N-1`). ✅ Root-caused:
+  the delta-sync watermark (`lastSync`) was keyed per-**cluster** and advanced to the responding
+  peer's "now" on every sync, while the burst loop round-robins peers — so a member a node missed
+  (push failed + full-sync predated the peer knowing it) was silently filtered out of all later
+  deltas until an unrelated `LastSeen` bump re-included it. Fixed by keying the watermark per
+  **(cluster, peer)** (`node/sync/syncer.go`); this also closes a latent cross-peer clock-skew
+  drop. Deterministic regression test (`lastsync_test.go`) fails on the old keying, passes on the
+  fix. ⬜ Remaining: confirm the slow 3/5/10-node integration lane is reliably green over repeats.
 - ⬜ Ghost-node churn after restart-with-new-key: faster ghost eviction or persist identity.
 
 ## M2 — Security baseline  ← **beta blocker**  (🔄 built; live smoke test pending)

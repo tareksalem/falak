@@ -142,7 +142,14 @@ type Syncer struct {
 	periodicStarted map[string]chan struct{} // clusterPath -> re-arm signal
 	peerCursor      map[string]int           // clusterPath -> round-robin peer index
 
-	// Track last sync times per cluster
+	// Track last sync times PER (cluster, peer). The delta-sync `since` sent
+	// to a peer MUST reflect only the last time we synced THAT peer: the
+	// server filters its entries by their UpdatedAt/LastSeen against `since`
+	// and stamps the response SyncTime with its own "now". A single
+	// per-cluster watermark advanced to "now" by a sync with peer A, then
+	// sent as `since` to peer B on the next round-robin tick, silently drops
+	// any member B holds whose UpdatedAt predates that watermark — the O1
+	// "expected N got N-1" convergence flake. Keyed via lastSyncKey.
 	lastSyncMu sync.RWMutex
 	lastSync   map[string]time.Time
 
@@ -589,10 +596,18 @@ func (s *Syncer) SyncFrom(ctx context.Context, clusterPath string, targetPeer pe
 	return s.syncFromPeer(ctx, clusterPath, targetPeer, nil)
 }
 
-// SyncDeltaFrom requests a delta sync (only changes since last sync) from a specific peer.
+// lastSyncKey builds the per-(cluster, peer) watermark key. The NUL
+// separator cannot appear in a cluster path or a libp2p peer ID, so the key
+// is unambiguous.
+func lastSyncKey(clusterPath, peerID string) string {
+	return clusterPath + "\x00" + peerID
+}
+
+// SyncDeltaFrom requests a delta sync (only changes since the last sync WITH
+// THIS PEER) from a specific peer.
 func (s *Syncer) SyncDeltaFrom(ctx context.Context, clusterPath string, targetPeer peer.ID) error {
 	s.lastSyncMu.RLock()
-	lastSync, ok := s.lastSync[clusterPath]
+	lastSync, ok := s.lastSync[lastSyncKey(clusterPath, targetPeer.String())]
 	s.lastSyncMu.RUnlock()
 
 	var lastSyncTime *timestamppb.Timestamp
@@ -692,10 +707,13 @@ func (s *Syncer) syncFromPeer(ctx context.Context, clusterPath string, targetPee
 		}
 	}
 
-	// Update last sync time
+	// Update the per-peer watermark. This records only what THIS peer had as
+	// of its response, so a future delta to this peer carries everything it
+	// learns in the meantime; a sync with a different peer never advances
+	// this peer's `since`.
 	if resp.SyncTime != nil {
 		s.lastSyncMu.Lock()
-		s.lastSync[clusterPath] = resp.SyncTime.AsTime()
+		s.lastSync[lastSyncKey(clusterPath, targetPeer.String())] = resp.SyncTime.AsTime()
 		s.lastSyncMu.Unlock()
 	}
 
