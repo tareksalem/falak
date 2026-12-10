@@ -79,7 +79,8 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   deltas until an unrelated `LastSeen` bump re-included it. Fixed by keying the watermark per
   **(cluster, peer)** (`node/sync/syncer.go`); this also closes a latent cross-peer clock-skew
   drop. Deterministic regression test (`lastsync_test.go`) fails on the old keying, passes on the
-  fix. ⬜ Remaining: confirm the slow 3/5/10-node integration lane is reliably green over repeats.
+  fix. ✅ Slow lane verified green over repeats: 3-node ×8, 5-node ×8, 10-node ×3 all PASS
+  (plus the env-gated fast harness `TestConvergence{3,5}Node_FlakeHunt` 60×/40× clean).
 - 🔄 Ghost-node churn. ✅ Fixed anti-entropy **resurrection**: after a node SWIM-removed a
   dead peer, a lagging peer re-gossiped it and every `phonebook.Add` path (sync
   `processMember`, Layer-1 push, gossip-announce subscriber) re-inserted it (the
