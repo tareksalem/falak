@@ -3,8 +3,17 @@ tmp/
 .claude/
 .vscode/
 certs
+# The bare `certs` above is meant for generated TLS material, but it also
+# matches the node/auth/certs SOURCE package (any path component named certs).
+# Re-include that package so it stays under version control.
+!node/auth/certs/
+!node/auth/certs/**
 CLAUDE.md
 logs
 *.log
 bin/
-falak
+# The built `falak` binary. Anchored so it does NOT match the cmd/falak
+# SOURCE package (a bare `falak` matches any path component named falak and
+# silently drops the whole package from version control).
+/falak
+/cmd/falak/falak

@@ -6,30 +6,57 @@ option go_package = "github.com/tareksalem/falak/api/proto/v1alpha1pb";
 
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
+import "google/api/annotations.proto";
 import "api/proto/v1alpha1/common.proto";
 
 // CapsuleService manages capsule lifecycle via the Falak API.
 service CapsuleService {
     // Create deploys a new capsule to the mesh.
-    rpc Create(CreateCapsuleRequest) returns (CapsuleResource);
+    rpc Create(CreateCapsuleRequest) returns (CapsuleResource) {
+        option (google.api.http) = {
+            post: "/v1alpha1/capsules"
+            body: "*"
+        };
+    }
 
     // Get returns a single capsule by ID.
-    rpc Get(GetCapsuleRequest) returns (CapsuleResource);
+    rpc Get(GetCapsuleRequest) returns (CapsuleResource) {
+        option (google.api.http) = {
+            get: "/v1alpha1/capsules/{id}"
+        };
+    }
 
     // List returns capsules matching the filter criteria.
-    rpc List(ListCapsulesRequest) returns (ListCapsulesResponse);
+    rpc List(ListCapsulesRequest) returns (ListCapsulesResponse) {
+        option (google.api.http) = {
+            get: "/v1alpha1/capsules"
+        };
+    }
 
     // Update modifies an existing capsule's spec.
-    rpc Update(UpdateCapsuleRequest) returns (CapsuleResource);
+    rpc Update(UpdateCapsuleRequest) returns (CapsuleResource) {
+        option (google.api.http) = {
+            put: "/v1alpha1/capsules/{id}"
+            body: "*"
+        };
+    }
 
     // Delete removes a capsule from the mesh.
-    rpc Delete(DeleteCapsuleRequest) returns (google.protobuf.Empty);
+    rpc Delete(DeleteCapsuleRequest) returns (google.protobuf.Empty) {
+        option (google.api.http) = {
+            delete: "/v1alpha1/capsules/{id}"
+        };
+    }
 
     // Watch streams capsule events in real time.
     rpc Watch(WatchCapsulesRequest) returns (stream WatchEvent);
 
     // Logs streams container logs from the node running the capsule.
-    rpc Logs(LogsRequest) returns (stream LogEntry);
+    rpc Logs(LogsRequest) returns (stream LogEntry) {
+        option (google.api.http) = {
+            get: "/v1alpha1/capsules/{capsule_id}/logs"
+        };
+    }
 }
 
 // --- Messages ------------------------------------------------------------
@@ -56,6 +83,17 @@ message CapsuleSpec {
     map<string, string> env = 13;
     repeated string command = 14;
     string network_mode = 15;
+    repeated PortMapping ports = 16;
+}
+
+// PortMapping mirrors capsule.PortMapping so the API can carry the
+// container port spec from a CUE file through to the runtime layer.
+// host=0 lets Podman pick a free host port at start.
+message PortMapping {
+    string name = 1;
+    int32 container = 2;
+    int32 host = 3;
+    string protocol = 4;  // "tcp" (default) or "udp"
 }
 
 message CapsuleStatus {
@@ -68,6 +106,8 @@ message ReplicaStatus {
     string node_id = 2;
     string status = 3;
     google.protobuf.Timestamp started_at = 4;
+    repeated PortMapping ports = 5;  // RESOLVED host-port bindings (actual host ports, incl. auto allocations)
+    string ip = 6;                   // resolved container IP (bridge mode); empty for host
 }
 
 message CreateCapsuleRequest {
@@ -92,6 +132,7 @@ message CreateCapsuleRequest {
     string registry_url = 19;
     string registry_username = 20;
     string registry_password = 21;
+    repeated PortMapping ports = 22;
 }
 
 message GetCapsuleRequest {

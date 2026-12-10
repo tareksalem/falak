@@ -139,6 +139,9 @@ func getBootstrapAddr(n *Node) string {
 // --- Tests ---
 
 func TestSingleNodeCluster(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "solo1", 0)
 	joinCluster(t, n1, "test/solo")
 
@@ -159,6 +162,9 @@ func TestSingleNodeCluster(t *testing.T) {
 }
 
 func TestTwoNodeCluster_JoinAndDrop(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "pair1", 0)
 	joinCluster(t, n1, "test/pair")
 
@@ -195,6 +201,9 @@ func TestTwoNodeCluster_JoinAndDrop(t *testing.T) {
 }
 
 func TestThreeNodeCluster_DropOne(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	n1 := testNode(t, "tri1", 0)
 	joinCluster(t, n1, "test/tri")
 
@@ -216,9 +225,15 @@ func TestThreeNodeCluster_DropOne(t *testing.T) {
 	n3ID := n3.ID().String()
 	n3.Stop()
 
-	// n1 and n2 should detect n3 gone
-	waitForNodeRemoved(t, n1, n3ID, "test/tri", 60*time.Second)
-	waitForNodeRemoved(t, n2, n3ID, "test/tri", 60*time.Second)
+	// n1 and n2 should detect n3 gone. Allow 90s (matching the 5/10-node
+	// drop tests): an ungraceful kill is detected via SWIM probe-failure
+	// escalation, and libp2p dial backoff suppresses repeat dials so the
+	// failure score climbs over several probe cycles (~suspected +45s,
+	// quarantined +55s observed under heavy parallel -count load). 60s was
+	// marginal and flaked under load; the node is still correctly detected
+	// and removed, just past 60s.
+	waitForNodeRemoved(t, n1, n3ID, "test/tri", 90*time.Second)
+	waitForNodeRemoved(t, n2, n3ID, "test/tri", 90*time.Second)
 
 	// Should have 2 entries remaining
 	entries1, _ := n1.Phonebook().GetByCluster("test/tri")
@@ -232,6 +247,9 @@ func TestThreeNodeCluster_DropOne(t *testing.T) {
 }
 
 func TestFiveNodeCluster_DropTwo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	nodes := make([]*Node, 5)
 	cluster := "test/five"
 
@@ -325,6 +343,9 @@ func TestTenNodeCluster(t *testing.T) {
 }
 
 func TestMultiCluster_Isolation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	// Node1 joins cluster A and cluster B
 	// Node2 joins cluster A only
 	// Node3 joins cluster B only

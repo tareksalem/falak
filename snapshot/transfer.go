@@ -130,8 +130,16 @@ func (s *TransferServer) handleStream(stream network.Stream) {
 		s.mu.Unlock()
 	}()
 
+	// Transfer file names relative to the leaf's PARENT dir, so the single
+	// exported checkpoint archive travels under its real base name (not "."),
+	// and a directory-tree snapshot travels under its leaf name. The receiver
+	// mirrors this by writing into the parent dir. (Before this, Walk on a
+	// single-file snapshot produced the relative name ".", which the receiver
+	// could not create over the archive-as-directory it had pre-made.)
+	sendRoot := filepath.Dir(snapPath)
+
 	// Collect files and compute checksum.
-	files, totalSize, checksum, err := collectFiles(snapPath)
+	files, totalSize, checksum, err := collectFiles(snapPath, sendRoot)
 	if err != nil {
 		s.logger.Warn("transfer: collect files failed",
 			zap.String("path", snapPath), zap.Error(err))
@@ -160,7 +168,7 @@ func (s *TransferServer) handleStream(stream network.Stream) {
 	}
 
 	for _, f := range files {
-		if err := sendFile(zw, snapPath, f); err != nil {
+		if err := sendFile(zw, sendRoot, f); err != nil {
 			s.logger.Warn("transfer: send file failed",
 				zap.String("file", f.Name), zap.Error(err))
 			zw.Close()
@@ -207,11 +215,16 @@ func PullSnapshot(
 		return nil, fmt.Errorf("transfer pull: peer does not have snapshot %s/%s", capsuleID, tag)
 	}
 
-	// Prepare local directory.
-	if err := store.EnsureDir(capsuleID, tag); err != nil {
+	// The snapshot leaf is a single file (the exported archive); received file
+	// names are relative to the leaf's PARENT, so write into the parent dir.
+	// EnsureDir on the leaf itself would create the archive path AS a directory,
+	// and the incoming file could not then be written over it
+	// (open ...: is a directory).
+	snapLeaf := store.SnapshotPath(capsuleID, tag)
+	destPath := filepath.Dir(snapLeaf)
+	if err := os.MkdirAll(destPath, 0700); err != nil {
 		return nil, fmt.Errorf("transfer pull: ensure dir: %w", err)
 	}
-	destPath := store.SnapshotPath(capsuleID, tag)
 
 	// Read compressed stream and verify checksum.
 	zr, err := zstd.NewReader(stream)
@@ -246,7 +259,7 @@ func PullSnapshot(
 		CapsuleID:    capsuleID,
 		Tag:          tag,
 		Size:         totalReceived,
-		Path:         destPath,
+		Path:         snapLeaf,
 		Checksum:     gotChecksum,
 		CreatedAt:    now,
 		LastAccessed: now,
@@ -275,7 +288,7 @@ type fileEntry struct {
 
 // collectFiles walks the snapshot directory, collecting files and
 // computing a SHA-256 checksum of all file contents concatenated.
-func collectFiles(snapPath string) ([]fileEntry, int64, string, error) {
+func collectFiles(snapPath, root string) ([]fileEntry, int64, string, error) {
 	var files []fileEntry
 	var totalSize int64
 	hasher := sha256.New()
@@ -287,7 +300,7 @@ func collectFiles(snapPath string) ([]fileEntry, int64, string, error) {
 		if info.IsDir() {
 			return nil
 		}
-		rel, err := filepath.Rel(snapPath, path)
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
@@ -315,7 +328,7 @@ func collectFiles(snapPath string) ([]fileEntry, int64, string, error) {
 
 // sendFile writes a single file (header + content) to the zstd writer.
 // Format: 4-byte header length (big-endian) + JSON header + file bytes.
-func sendFile(w io.Writer, snapPath string, f fileEntry) error {
+func sendFile(w io.Writer, root string, f fileEntry) error {
 	hdr := FileHeader{Name: f.Name, Size: f.Size}
 	hdrBytes, err := json.Marshal(hdr)
 	if err != nil {
@@ -333,7 +346,7 @@ func sendFile(w io.Writer, snapPath string, f fileEntry) error {
 	}
 
 	// Write file content.
-	path := filepath.Join(snapPath, f.Name)
+	path := filepath.Join(root, f.Name)
 	file, err := os.Open(path)
 	if err != nil {
 		return err

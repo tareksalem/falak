@@ -103,13 +103,19 @@ func detectSocket() string {
 	return "/run/podman/podman.sock"
 }
 
-// apiURL builds a URL for the Podman REST API. All requests go to
-// http://d/v5.0.0/... — the host is ignored because we dial the socket.
+// apiURL builds a URL for the Podman REST API. All endpoints used by
+// Falak's runtime are libpod-flavoured (images/pull, containers/create,
+// containers/{id}/checkpoint, etc. — names that don't exist in the
+// Docker-compat namespace), so every request must be prefixed with
+// `/v5.0.0/libpod`. Dropping the `/libpod` segment yields 405 on every
+// call because the bare `/v5.0.0/<x>` paths map to the Docker-compat
+// API which uses different verbs and request shapes. The host is
+// ignored — we dial the unix socket directly.
 func apiURL(path string, query url.Values) string {
 	u := url.URL{
 		Scheme:   "http",
 		Host:     "d",
-		Path:     "/v5.0.0" + path,
+		Path:     "/v5.0.0/libpod" + path,
 		RawQuery: query.Encode(),
 	}
 	return u.String()
@@ -147,6 +153,97 @@ func (r *Runtime) Pull(ctx context.Context, image string, opts ...runtime.PullOp
 		return fmt.Errorf("podman pull: status %d", resp.StatusCode)
 	}
 	return nil
+}
+
+// PullStreaming fetches an OCI image via Podman's libpod pull endpoint and
+// invokes onProgress for every JSON-Lines progress record returned by the
+// daemon. progressDetail.current and progressDetail.total are forwarded as
+// (current, total) on each call. Records without numeric progress (e.g.
+// the terminal "stream":"..." status line) yield a (0, 0) call so callers
+// can implement rate-limited heartbeats without inspecting the payload.
+//
+// onProgress is called synchronously from the parser goroutine; it must
+// not block. The method returns when the daemon closes the response body
+// or the context is cancelled. Network and protocol errors are wrapped
+// with %w so callers can use errors.Is.
+//
+// When onProgress is nil, PullStreaming degrades to a plain Pull (no
+// callback overhead). The method always drains the response body before
+// returning so the underlying HTTP connection can be reused.
+func (r *Runtime) PullStreaming(ctx context.Context, image string, onProgress func(current, total int64), opts ...runtime.PullOption) error {
+	cfg := runtime.ApplyPullOptions(opts...)
+	r.logger.Info("podman: streaming pull", zap.String("image", image))
+
+	q := url.Values{"reference": {image}}
+	if cfg.ForcePull {
+		q.Set("policy", "always")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL("/images/pull", q), nil)
+	if err != nil {
+		return fmt.Errorf("podman pull: %w", err)
+	}
+	if cfg.Username != "" {
+		req.SetBasicAuth(cfg.Username, cfg.Password)
+	}
+
+	resp, err := r.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("podman pull: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("podman pull: status %d", resp.StatusCode)
+	}
+
+	if onProgress == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+
+	if err := parsePullProgress(resp.Body, onProgress); err != nil {
+		return fmt.Errorf("podman pull: stream: %w", err)
+	}
+	return nil
+}
+
+// parsePullProgress reads the Podman pull endpoint's JSON-Lines progress
+// feed from r and invokes onProgress for every record. Each record carries
+// an optional `progressDetail` object with `current` and `total` byte
+// counts; records without that object pass (0, 0) so the caller still
+// observes liveness. EOF and io.ErrUnexpectedEOF are treated as the
+// daemon's clean close of the stream.
+//
+// Pulled out as a free function so the test suite can drive it from a
+// canned buffer without standing up an HTTP fixture.
+func parsePullProgress(r io.Reader, onProgress func(current, total int64)) error {
+	dec := json.NewDecoder(r)
+	dec.UseNumber()
+	for {
+		var record struct {
+			ProgressDetail *struct {
+				Current json.Number `json:"current"`
+				Total   json.Number `json:"total"`
+			} `json:"progressDetail"`
+		}
+		if err := dec.Decode(&record); err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				return nil
+			}
+			return err
+		}
+		var current, total int64
+		if record.ProgressDetail != nil {
+			if v, parseErr := record.ProgressDetail.Current.Int64(); parseErr == nil {
+				current = v
+			}
+			if v, parseErr := record.ProgressDetail.Total.Int64(); parseErr == nil {
+				total = v
+			}
+		}
+		onProgress(current, total)
+	}
 }
 
 // Create sets up a container without starting it.
@@ -391,21 +488,54 @@ func (r *Runtime) Checkpoint(ctx context.Context, id string, snapshotPath string
 
 // Restore creates and starts a container from a CRIU checkpoint archive.
 //
-// Podman v5 API: POST /containers/{name}/restore with import query param
-// pointing to the checkpoint archive path on the Podman host.
+// Podman v5 API: POST /containers/{name}/restore. The libpod restore
+// endpoint types `import` as a BOOL and reads the checkpoint archive
+// from the REQUEST BODY (Content-Type application/x-tar). We therefore
+// stream the archive at snapshotPath in the body and set import=true —
+// the symmetric counterpart of Checkpoint, which uses export=true and
+// reads the archive from the RESPONSE body.
+//
+// The restored container's HOST-PORT publishing is NOT captured in the CRIU
+// checkpoint: an auto-assigned host port is a runtime allocation, and even a
+// fixed mapping must be re-declared on the import path. We therefore forward
+// cfg.Ports as repeated `publishPorts` query values so the restored container
+// re-publishes them (verified live: import=true DOES accept publishPorts →
+// HTTP 200 + a fresh host port in Inspect). Without this, a snapshot-restored
+// replica comes up with no published host port (O15).
 func (r *Runtime) Restore(ctx context.Context, id string, snapshotPath string, opts ...runtime.RestoreOption) error {
+	cfg := runtime.ApplyRestoreOptions(opts...)
+
 	r.logger.Info("podman: restoring container",
-		zap.String("id", id), zap.String("path", snapshotPath))
+		zap.String("id", id), zap.String("path", snapshotPath),
+		zap.Int("published_ports", len(cfg.Ports)))
+
+	f, err := os.Open(snapshotPath)
+	if err != nil {
+		return fmt.Errorf("podman restore: open snapshot: %w", err)
+	}
+	defer f.Close()
 
 	q := url.Values{
-		"import": {snapshotPath},
+		"import": {"true"},
 		"name":   {id},
+	}
+	// Re-declare published ports on the import path. url.Values supports
+	// repeats, so each mapping is one publishPorts value in Podman's
+	// "[hostPort:]containerPort[/proto]" form.
+	for _, p := range cfg.Ports {
+		q.Add("publishPorts", formatPublishPort(p))
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		apiURL("/containers/"+id+"/restore", q), nil)
+		apiURL("/containers/"+id+"/restore", q), f)
 	if err != nil {
 		return fmt.Errorf("podman restore: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-tar")
+	// Set ContentLength so the upload is sent with a fixed length instead
+	// of chunked transfer encoding (some libpod versions reject chunked).
+	if st, statErr := os.Stat(snapshotPath); statErr == nil {
+		req.ContentLength = st.Size()
 	}
 
 	resp, err := r.client.Do(req)
@@ -427,6 +557,28 @@ func (r *Runtime) Restore(ctx context.Context, id string, snapshotPath string, o
 	r.mu.Unlock()
 
 	return nil
+}
+
+// formatPublishPort renders a PortMapping as a Podman publishPorts value in
+// "[hostPort:]containerPort[/proto]" form:
+//   - HostPort > 0  → "<hostPort>:<containerPort>" (user-specified, honored verbatim)
+//   - HostPort == 0 → "<containerPort>"            (auto — Podman picks a free host port)
+//
+// The protocol suffix is appended only when the protocol is non-empty and not
+// the implicit "tcp", matching Podman's own defaulting so the common case
+// stays terse.
+func formatPublishPort(p runtime.PortMapping) string {
+	var b strings.Builder
+	if p.HostPort > 0 {
+		fmt.Fprintf(&b, "%d:%d", p.HostPort, p.ContainerPort)
+	} else {
+		fmt.Fprintf(&b, "%d", p.ContainerPort)
+	}
+	if p.Protocol != "" && p.Protocol != "tcp" {
+		b.WriteByte('/')
+		b.WriteString(p.Protocol)
+	}
+	return b.String()
 }
 
 // Stats returns a channel of periodic resource usage snapshots.
@@ -583,6 +735,9 @@ func (r *Runtime) Inspect(ctx context.Context, id string) (runtime.ContainerInfo
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusNotFound {
+		return runtime.ContainerInfo{}, fmt.Errorf("podman inspect %s: %w", id, runtime.ErrContainerNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return runtime.ContainerInfo{}, fmt.Errorf("podman inspect: status %d", resp.StatusCode)
 	}

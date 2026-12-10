@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/tareksalem/falak/capsule"
+	capsuleEnums "github.com/tareksalem/falak/capsule/enums"
 )
 
 // --- Test fixtures -----------------------------------------------------------
@@ -114,7 +115,7 @@ func TestIsEligible_HardPlacementRuleFails(t *testing.T) {
 		c.Spec.PlacementRules = []capsule.PlacementRule{
 			{
 				Name:     "gpu required",
-				Type:     capsule.PlacementTypeEnum.Node(),
+				Type:     capsuleEnums.PlacementTypeEnum.Node(),
 				Labels:   capsule.Labels{"gpu": "true"},
 				Required: true,
 			},
@@ -133,7 +134,7 @@ func TestIsEligible_HardPlacementRulePasses(t *testing.T) {
 		c.Spec.PlacementRules = []capsule.PlacementRule{
 			{
 				Name:     "gpu required",
-				Type:     capsule.PlacementTypeEnum.Node(),
+				Type:     capsuleEnums.PlacementTypeEnum.Node(),
 				Labels:   capsule.Labels{"gpu": "true"},
 				Required: true,
 			},
@@ -154,7 +155,7 @@ func TestIsEligible_SoftRulesIgnoredByEligibility(t *testing.T) {
 		c.Spec.PlacementRules = []capsule.PlacementRule{
 			{
 				Name:     "prefer gpu",
-				Type:     capsule.PlacementTypeEnum.Node(),
+				Type:     capsuleEnums.PlacementTypeEnum.Node(),
 				Labels:   capsule.Labels{"gpu": "true"},
 				Required: false,
 			},
@@ -232,12 +233,39 @@ func TestFactorCPUHeadroom_Applied(t *testing.T) {
 	}
 }
 
-func TestFactorCPUHeadroom_NotApplicableWhenCapsuleHasNoCPU(t *testing.T) {
+// TestFactorCPUHeadroom_RequestIndependent verifies O9-A: a capsule with
+// no CPU request still gets a headroom score equal to free/total, so two
+// otherwise-identical bare capsules differentiate a busy node from an idle
+// one. Only a node with no reported capacity (total <= 0) is notApplicable.
+func TestFactorCPUHeadroom_RequestIndependent(t *testing.T) {
+	c := minimalCapsule("test") // no CPU request
+	node := healthyNode("n1")   // 8 free / 8 total
+	got := factorCPUHeadroom(c, node)
+	if !got.Applied {
+		t.Fatal("request-independent headroom should apply when total > 0")
+	}
+	if got.Value != 1.0 {
+		t.Errorf("empty node should score 1.0 (8/8), got %v", got.Value)
+	}
+
+	busy := healthyNode("n2", func(n *NodeState) {
+		n.Resources.CPUCoresFree = 2 // 2 free / 8 total
+	})
+	got = factorCPUHeadroom(c, busy)
+	if !got.Applied || got.Value != 0.25 {
+		t.Errorf("busy node should score 0.25 (2/8), got %+v", got)
+	}
+}
+
+func TestFactorCPUHeadroom_NotApplicableWhenNodeHasNoCapacity(t *testing.T) {
 	c := minimalCapsule("test")
-	node := healthyNode("n1")
+	node := healthyNode("n1", func(n *NodeState) {
+		n.Resources.CPUCoresTotal = 0
+		n.Resources.CPUCoresFree = 0
+	})
 	got := factorCPUHeadroom(c, node)
 	if got.Applied {
-		t.Error("should not apply when capsule has no CPU requirement")
+		t.Error("should not apply when node has not reported CPU capacity")
 	}
 }
 
@@ -275,13 +303,13 @@ func TestFactorSoftPlacementMatch_PartialMatch(t *testing.T) {
 		c.Spec.PlacementRules = []capsule.PlacementRule{
 			{
 				Name:     "prefer gpu",
-				Type:     capsule.PlacementTypeEnum.Node(),
+				Type:     capsuleEnums.PlacementTypeEnum.Node(),
 				Labels:   capsule.Labels{"gpu": "true"},
 				Required: false,
 			},
 			{
 				Name:     "prefer ssd",
-				Type:     capsule.PlacementTypeEnum.Node(),
+				Type:     capsuleEnums.PlacementTypeEnum.Node(),
 				Labels:   capsule.Labels{"ssd": "true"},
 				Required: false,
 			},
@@ -303,10 +331,10 @@ func TestFactorAffinityProximity(t *testing.T) {
 	c := minimalCapsule("test", func(c *capsule.Capsule) {
 		c.Spec.PlacementRules = []capsule.PlacementRule{
 			{
-				Name:  "near db",
-				Type:  capsule.PlacementTypeEnum.Capsule(),
-				Mode:  capsule.PlacementModeEnum.Near(),
-				Names: []string{"db"},
+				Name:   "near db",
+				Type:   capsuleEnums.PlacementTypeEnum.Capsule(),
+				Mode:   capsuleEnums.PlacementModeEnum.Near(),
+				Names:  []string{"db"},
 				Labels: capsule.Labels{"node": "same"},
 			},
 		}
@@ -337,16 +365,16 @@ func TestFactorLoadPenalty(t *testing.T) {
 		t.Errorf("empty node should score 1.0, got %+v", got)
 	}
 
-	// 25 capsules running: 25/50 = 0.5 utilization, penalty value 0.5
+	// 10 capsules running: 10/20 = 0.5 utilization, free-capacity value 0.5
 	loaded := healthyNode("n1", func(n *NodeState) {
-		n.RunningCapsuleCount = 25
+		n.RunningCapsuleCount = 10
 	})
 	got = factorLoadPenalty(loaded)
 	if got.Value != 0.5 {
 		t.Errorf("loaded node should score 0.5, got %v", got.Value)
 	}
 
-	// At and beyond saturation: 0
+	// At and beyond saturation (>= softCap 20): 0
 	full := healthyNode("n1", func(n *NodeState) {
 		n.RunningCapsuleCount = 100
 	})

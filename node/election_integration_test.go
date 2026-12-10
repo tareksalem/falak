@@ -7,16 +7,17 @@ import (
 	"time"
 
 	"github.com/tareksalem/falak/capsule"
+	"github.com/tareksalem/falak/capsule/enums"
 	"github.com/tareksalem/falak/node/internal/events"
 )
 
 // electionWatcher records every ElectionWon / ElectionLost / ElectionFailed
 // event seen on a node's event bus, indexed by capsule ID.
 type electionWatcher struct {
-	mu      sync.Mutex
-	wonOn   map[string]string // capsuleID -> winnerNodeID
-	lostOn  map[string]string // capsuleID -> winnerNodeID (as observed by losing node)
-	failed  map[string]string // capsuleID -> reason
+	mu     sync.Mutex
+	wonOn  map[string]string // capsuleID -> winnerNodeID
+	lostOn map[string]string // capsuleID -> winnerNodeID (as observed by losing node)
+	failed map[string]string // capsuleID -> reason
 }
 
 func newElectionWatcher() *electionWatcher {
@@ -95,6 +96,9 @@ func (w *electionWatcher) failedFor(capsuleID string) (string, bool) {
 // winning node ends in Assigned (the next phase, which would be
 // Executing, belongs to the runtime module).
 func TestElection_3Node_SinglePicker(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const cluster = "test/dc1/election-pick"
 
 	n1 := testNode(t, "elec1", 0)
@@ -188,9 +192,9 @@ func TestElection_3Node_SinglePicker(t *testing.T) {
 	if c == nil {
 		t.Fatalf("winning node %s does not know about capsule %s", winner, capsuleID)
 	}
-	if c.Status == capsule.CapsuleStatusEnum.Created() ||
-		c.Status == capsule.CapsuleStatusEnum.Announced() ||
-		c.Status == capsule.CapsuleStatusEnum.Electing() {
+	if c.Status == enums.CapsuleStatusEnum.Created() ||
+		c.Status == enums.CapsuleStatusEnum.Announced() ||
+		c.Status == enums.CapsuleStatusEnum.Electing() {
 		t.Errorf("winning node lifecycle should be past Electing, got %s", c.Status)
 	}
 }
@@ -203,6 +207,9 @@ func TestElection_3Node_SinglePicker(t *testing.T) {
 // detect the node failure (protocol period + failure threshold), so the
 // test has a generous timeout.
 func TestElection_NodeFailureReElection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const cluster = "test/dc1/reelect"
 
 	n1 := testNode(t, "re1", 0)
@@ -335,6 +342,9 @@ func TestElection_NodeFailureReElection(t *testing.T) {
 // within the same capsule is ensured by the ExcludeNodes field of each
 // election request.
 func TestElection_MultiReplica(t *testing.T) {
+	if testing.Short() {
+		t.Skip("integration test")
+	}
 	const cluster = "test/dc1/multi-replica"
 
 	n1 := testNode(t, "mr1", 0)

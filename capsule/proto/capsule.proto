@@ -27,6 +27,55 @@ message CapsuleSpec {
     MomentumConfig momentum_config = 13;
     string image_alias = 14;
     repeated string command = 15;
+    CapsuleKind kind = 16;                       // default: CAPSULE_KIND_CAPSULE
+    string group_id = 17;                        // set on member capsules; empty otherwise
+    bool group_member = 18;                      // true on member capsules
+    GroupSpec group = 19;                        // set when kind == CAPSULE_KIND_GROUP
+}
+
+// CapsuleKind discriminates standalone capsules from group-kind ones.
+enum CapsuleKind {
+    CAPSULE_KIND_UNSPECIFIED = 0;
+    CAPSULE_KIND_CAPSULE = 1;
+    CAPSULE_KIND_GROUP = 2;
+}
+
+// ColocationMode controls whether group members must share a node.
+enum ColocationMode {
+    COLOCATION_MODE_UNSPECIFIED = 0;
+    COLOCATION_MODE_SAME_NODE = 1;
+    COLOCATION_MODE_SAME_ORBIT = 2;
+}
+
+// MemberDeps lists the names of other group members a member depends on.
+message MemberDeps {
+    repeated string depends_on = 1;
+}
+
+// MemberSpec is a CapsuleSpec scoped to a group context. At admission time,
+// each MemberSpec is materialized into a full Capsule with kind set to
+// CAPSULE_KIND_CAPSULE and group_id pointing at the parent group.
+//
+// Fields 3 and 4 (discovers, replica_labels) are reserved for Phase 11.
+// Phase 10 admission rejects any input setting those fields with a clear
+// "feature not yet supported" error; reserving the IDs here keeps wire
+// compatibility when Phase 11 lands.
+message MemberSpec {
+    string name = 1;                             // member name (DNS-friendly)
+    CapsuleSpec spec = 2;                        // full capsule spec; kind is forced to CAPSULE_KIND_CAPSULE at admission
+    reserved 3, 4;                               // discovers, replica_labels — Phase 11
+}
+
+// GroupSpec is set on capsules with kind == CAPSULE_KIND_GROUP. It carries
+// the canonical member specs (for cascade), a dependency DAG keyed by
+// member name, the post-admission member capsule IDs, and the cascade
+// delete flag.
+message GroupSpec {
+    ColocationMode colocation = 1;
+    repeated MemberSpec members = 2;             // canonical member specs for cascading
+    map<string, MemberDeps> deps = 3;            // member_name -> dependencies
+    repeated string member_ids = 4;              // populated after admission
+    bool cascade_delete = 5;                     // false leaves members standalone on group delete
 }
 
 message ResourceRequirements {
@@ -145,6 +194,37 @@ message ReplicaState {
     string node_id = 2;
     string status = 3;                           // "electing", "assigned", "running", "stopping"
     google.protobuf.Timestamp started_at = 4;
+    string ip = 5;                               // resolved container IP (bridge mode); empty for host
+    repeated PortBinding ports = 6;              // resolved host-port bindings (auto ports are runtime allocations)
+
+    // Partition double-win fencing (O18). These three fields form the
+    // per-(capsule, replica) binding key. The comparator that resolves a
+    // double-win — two nodes committing the same replica slot after a
+    // partition heal — orders bindings by:
+    //   1. Higher epoch wins (monotonic per-replica election term).
+    //   2. Higher claim_score wins.
+    //   3. Smaller claim_offset_micros wins (the O14b priority delay).
+    //   4. Lexicographically smaller node_id wins.
+    // The (score, offset) pair is FROZEN at bind time (the winning claim's
+    // O14 key) and NEVER recomputed on a mirror, so every node reaches the
+    // same verdict from the gossiped tuple alone. Legacy rows load epoch 0
+    // and are superseded by any real epoch >= 1. epoch is also the future
+    // storage fence token for stateful capsules (reject writes below it).
+    int64 epoch = 7;
+    double claim_score = 8;
+    int64 claim_offset_micros = 9;
+}
+
+// PortBinding is a resolved container->host port mapping observed after the
+// container is running. Distinct from the SPEC PortMapping: an auto-assigned
+// host port (spec host_port = 0) becomes a concrete allocation here, and a
+// restored replica re-publishes a fresh host port. Recorded per-replica for
+// observability (external/NodePort access + `capsule get`); the service mesh
+// dials the bridge IP + container port and never uses the host port.
+message PortBinding {
+    string name = 1;                             // human-readable label (e.g. "http")
+    uint32 container_port = 2;
+    uint32 host_port = 3;                        // 0 = unresolved (auto port not yet bound)
 }
 
 message MomentumState {

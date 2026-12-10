@@ -10,6 +10,9 @@ import (
 )
 
 func TestFourNodePubSubDelivery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	cluster := "test/pubsub-delivery"
 	nodes := make([]*Node, 4)
 
@@ -105,6 +108,9 @@ func TestFourNodePubSubDelivery(t *testing.T) {
 }
 
 func TestFourNode_DropTwoSimultaneously(t *testing.T) {
+	if testing.Short() {
+		t.Skip("multi-node cluster/SWIM integration (slow); run without -short")
+	}
 	cluster := "test/drop-two"
 	nodes := make([]*Node, 4)
 

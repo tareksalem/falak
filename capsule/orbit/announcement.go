@@ -86,8 +86,19 @@ func NewAnnouncer(manager *Manager, opts ...AnnouncerOption) *Announcer {
 	return a
 }
 
-// Announce publishes a capsule announcement to its orbit.
+// Announce publishes a capsule announcement to the capsule's declared
+// orbit. Retained for back-compat / named-orbit callers; the node now
+// announces via AnnounceOn(CapsuleControlOrbit) so every cluster member
+// observes the capsule.
 func (a *Announcer) Announce(ctx context.Context, c *capsule.Capsule) error {
+	return a.AnnounceOn(ctx, c, c.Spec.Orbit)
+}
+
+// AnnounceOn publishes a capsule announcement on the given logical orbit
+// (e.g. orbit.CapsuleControlOrbit for the cluster-wide control plane).
+// The capsule's declared Spec.Orbit is still carried in the payload as a
+// gravity/affinity hint regardless of the transport orbit.
+func (a *Announcer) AnnounceOn(ctx context.Context, c *capsule.Capsule, orbitName string) error {
 	announcement := &capsulePb.CapsuleAnnouncement{
 		Capsule:        capsuleToProto(c),
 		AnnouncingNode: a.nodeID,
@@ -103,7 +114,13 @@ func (a *Announcer) Announce(ctx context.Context, c *capsule.Capsule) error {
 		return err
 	}
 
-	if err := a.manager.Publish(ctx, c.Spec.Orbit, data); err != nil {
+	if err := a.manager.Publish(ctx, orbitName, data); err != nil {
+		a.logger.Error("Capsule announcement failed",
+			zap.String("capsule_id", c.ID.String()),
+			zap.String("name", c.Spec.Name),
+			zap.String("cluster", c.ClusterID),
+			zap.String("orbit", orbitName),
+			zap.String("hint_orbit", c.Spec.Orbit))
 		return fmt.Errorf("failed to publish announcement: %w", err)
 	}
 
@@ -111,12 +128,20 @@ func (a *Announcer) Announce(ctx context.Context, c *capsule.Capsule) error {
 		zap.String("capsule_id", c.ID.String()),
 		zap.String("name", c.Spec.Name),
 		zap.String("cluster", c.ClusterID),
-		zap.String("orbit", c.Spec.Orbit))
+		zap.String("orbit", orbitName),
+		zap.String("hint_orbit", c.Spec.Orbit))
 	return nil
 }
 
-// UpdateStatus publishes a capsule status update.
+// UpdateStatus publishes a capsule status update on the capsule's declared
+// orbit. Prefer UpdateStatusOn(CapsuleControlOrbit) so every cluster member
+// observes the transition.
 func (a *Announcer) UpdateStatus(ctx context.Context, c *capsule.Capsule) error {
+	return a.UpdateStatusOn(ctx, c, c.Spec.Orbit)
+}
+
+// UpdateStatusOn publishes a capsule status update on the given logical orbit.
+func (a *Announcer) UpdateStatusOn(ctx context.Context, c *capsule.Capsule, orbitName string) error {
 	update := &capsulePb.CapsuleStatusUpdate{
 		CapsuleId: c.ID.String(),
 		Status:    string(c.Status),
@@ -139,14 +164,14 @@ func (a *Announcer) UpdateStatus(ctx context.Context, c *capsule.Capsule) error 
 		return err
 	}
 
-	if err := a.manager.Publish(ctx, c.Spec.Orbit, data); err != nil {
+	if err := a.manager.Publish(ctx, orbitName, data); err != nil {
 		return fmt.Errorf("failed to publish status update: %w", err)
 	}
 
 	a.logger.Debug("capsule status updated",
 		zap.String("capsule_id", c.ID.String()),
 		zap.String("cluster", c.ClusterID),
-		zap.String("orbit", c.Spec.Orbit),
+		zap.String("orbit", orbitName),
 		zap.String("status", string(c.Status)))
 	return nil
 }
@@ -306,9 +331,7 @@ func specToProto(s *capsule.CapsuleSpec) *capsulePb.CapsuleSpec {
 			Max:   s.Replicas.Max,
 			Exact: s.Replicas.Exact,
 		},
-		Runtime: &capsulePb.RuntimeConfig{
-			Env: s.Runtime.Env,
-		},
+		Runtime: runtimeConfigToProto(&s.Runtime),
 		MomentumConfig: &capsulePb.MomentumConfig{
 			Base:               s.MomentumConfig.Base,
 			BoostOnTraffic:     s.MomentumConfig.BoostOnTraffic,
@@ -338,6 +361,131 @@ func specToProto(s *capsule.CapsuleSpec) *capsulePb.CapsuleSpec {
 		})
 	}
 
+	// Group fields (Phase 10). Kind defaults to UNSPECIFIED when the Go
+	// CapsuleKind is empty; receivers treat that as Capsule.
+	pb.Kind = capsuleKindToProto(s.Kind)
+	pb.GroupId = s.GroupID.String()
+	pb.GroupMember = s.GroupMember
+	if s.Group != nil {
+		pb.Group = groupSpecToProto(s.Group)
+	}
+
+	return pb
+}
+
+// runtimeConfigToProto serializes the FULL runtime config for gossip. Every
+// field must be carried: a capsule is created (and its CUE parsed) on a single
+// origin node, then gossiped to the rest — so any field omitted here is
+// silently lost on every non-origin node. Dropping Network.Ports, for example,
+// left gossiped replicas cold-starting with no published host port while the
+// origin node's replica had one (the "only 1 of N replicas has a port" bug).
+func runtimeConfigToProto(r *capsule.RuntimeConfig) *capsulePb.RuntimeConfig {
+	pb := &capsulePb.RuntimeConfig{
+		Env:                  r.Env,
+		StatsIntervalSeconds: int32(r.StatsInterval.Seconds()),
+		Network: &capsulePb.NetworkConfig{
+			Mode: string(r.Network.Mode),
+		},
+		FailurePolicy: &capsulePb.FailurePolicy{
+			RestartLimit:           int32(r.FailurePolicy.RestartLimit),
+			MaxNodeAttempts:        int32(r.FailurePolicy.MaxNodeAttempts),
+			GracefulTimeoutSeconds: int32(r.FailurePolicy.GracefulTimeout.Seconds()),
+		},
+		LogRetention: &capsulePb.LogRetention{
+			MaxFileSizeMb: int32(r.LogRetention.MaxFileSizeMB),
+			MaxFiles:      int32(r.LogRetention.MaxFiles),
+		},
+		Snapshot: &capsulePb.SnapshotConfig{
+			MaxPerCapsule: int32(r.SnapshotConfig.MaxPerCapsule),
+			TtlSeconds:    int32(r.SnapshotConfig.TTL.Seconds()),
+		},
+	}
+	for _, p := range r.Network.Ports {
+		pb.Network.Ports = append(pb.Network.Ports, &capsulePb.PortMapping{
+			Name:          p.Name,
+			ContainerPort: uint32(p.ContainerPort),
+			HostPort:      uint32(p.HostPort),
+			Protocol:      p.Protocol,
+		})
+	}
+	if r.HealthCheck != nil {
+		pb.HealthCheck = &capsulePb.HealthCheck{
+			Type:                string(r.HealthCheck.Type),
+			Path:                r.HealthCheck.Path,
+			Port:                uint32(r.HealthCheck.Port),
+			IntervalSeconds:     int32(r.HealthCheck.Interval.Seconds()),
+			TimeoutSeconds:      int32(r.HealthCheck.Timeout.Seconds()),
+			Retries:             int32(r.HealthCheck.Retries),
+			InitialDelaySeconds: int32(r.HealthCheck.InitialDelay.Seconds()),
+		}
+	}
+	if r.Registry != nil {
+		pb.Registry = &capsulePb.RegistryAuth{
+			Url:               r.Registry.URL,
+			UsernameEncrypted: r.Registry.UsernameEncrypted,
+			PasswordEncrypted: r.Registry.PasswordEncrypted,
+		}
+	}
+	return pb
+}
+
+// capsuleKindToProto maps the Go CapsuleKind enum onto the proto enum
+// values. Empty Go-side maps to UNSPECIFIED (receivers default to
+// Capsule), preserving backward compatibility with rows persisted
+// before the Phase 10 schema migration.
+func capsuleKindToProto(k capsule.CapsuleKind) capsulePb.CapsuleKind {
+	switch k {
+	case capsule.CapsuleKindEnum.Group():
+		return capsulePb.CapsuleKind_CAPSULE_KIND_GROUP
+	case capsule.CapsuleKindEnum.Capsule():
+		return capsulePb.CapsuleKind_CAPSULE_KIND_CAPSULE
+	default:
+		return capsulePb.CapsuleKind_CAPSULE_KIND_UNSPECIFIED
+	}
+}
+
+// colocationToProto maps the Go ColocationMode onto the proto enum.
+// Empty Go-side maps to UNSPECIFIED.
+func colocationToProto(m capsule.ColocationMode) capsulePb.ColocationMode {
+	switch m {
+	case capsule.ColocationModeEnum.SameNode():
+		return capsulePb.ColocationMode_COLOCATION_MODE_SAME_NODE
+	case capsule.ColocationModeEnum.SameOrbit():
+		return capsulePb.ColocationMode_COLOCATION_MODE_SAME_ORBIT
+	default:
+		return capsulePb.ColocationMode_COLOCATION_MODE_UNSPECIFIED
+	}
+}
+
+// groupSpecToProto converts a Go GroupSpec to its proto representation.
+// Members are converted via specToProto (recursive — but a member's
+// CapsuleSpec is Kind=Capsule and has no Group, so recursion terminates).
+func groupSpecToProto(g *capsule.GroupSpec) *capsulePb.GroupSpec {
+	if g == nil {
+		return nil
+	}
+	pb := &capsulePb.GroupSpec{
+		Colocation:    colocationToProto(g.Colocation),
+		CascadeDelete: g.CascadeDelete,
+	}
+	for _, mid := range g.MemberIDs {
+		pb.MemberIds = append(pb.MemberIds, mid.String())
+	}
+	for _, m := range g.Members {
+		mPb := &capsulePb.MemberSpec{
+			Name: m.Name,
+			Spec: specToProto(&m.Spec),
+		}
+		pb.Members = append(pb.Members, mPb)
+		if len(m.DependsOn) > 0 {
+			if pb.Deps == nil {
+				pb.Deps = make(map[string]*capsulePb.MemberDeps)
+			}
+			pb.Deps[m.Name] = &capsulePb.MemberDeps{
+				DependsOn: append([]string(nil), m.DependsOn...),
+			}
+		}
+	}
 	return pb
 }
 
@@ -349,7 +497,33 @@ func replicaStatesToProto(replicas []capsule.ReplicaState) []*capsulePb.ReplicaS
 			NodeId:    r.NodeID,
 			Status:    string(r.Status),
 			StartedAt: timestamppb.New(r.StartedAt),
+			Ip:        r.IP,
+			Ports:     portBindingsToProto(r.Ports),
+			// O18 binding key — the frozen (epoch, score, offset) tuple must
+			// ride inside the gossiped ReplicaState so every node resolves a
+			// double-win from the wire alone, never recomputing.
+			Epoch:             r.Epoch,
+			ClaimScore:        r.ClaimScore,
+			ClaimOffsetMicros: r.ClaimOffsetMicros,
 		})
 	}
 	return result
+}
+
+// portBindingsToProto lifts resolved per-replica host-port bindings onto the
+// gossip wire so peers observe the ACTUAL host ports of a running replica
+// (auto ports are runtime allocations absent from the spec).
+func portBindingsToProto(bindings []capsule.PortBinding) []*capsulePb.PortBinding {
+	if len(bindings) == 0 {
+		return nil
+	}
+	out := make([]*capsulePb.PortBinding, 0, len(bindings))
+	for _, b := range bindings {
+		out = append(out, &capsulePb.PortBinding{
+			Name:          b.Name,
+			ContainerPort: uint32(b.ContainerPort),
+			HostPort:      uint32(b.HostPort),
+		})
+	}
+	return out
 }

@@ -71,6 +71,19 @@ const (
 
 	// MinConfirmationsRequired is the minimum number of confirmations needed (if cluster has enough nodes).
 	MinConfirmationsRequired = 1
+
+	// DefaultStep2MeshWaitTimeout bounds how long publishStep2 waits for the
+	// gossipsub mesh on the auth topic to have at least one peer before the
+	// first new_member publish (Layer 3 of the O13 join-convergence fix).
+	// This closes the window where a voucher publishes the announcement
+	// before a just-joined peer's mesh is ready, causing that peer to miss it.
+	// We publish anyway on timeout — Layers 1/2 are the backstop — so a join
+	// can never stall indefinitely here.
+	DefaultStep2MeshWaitTimeout = 2 * time.Second
+
+	// DefaultStep2MeshPollInterval is how often publishStep2 re-checks the
+	// mesh peer count while waiting.
+	DefaultStep2MeshPollInterval = 50 * time.Millisecond
 )
 
 var (
@@ -102,6 +115,13 @@ type Authenticator struct {
 	// Cluster root keys (derived from PSK, protected by rootKeyMu)
 	rootKeyMu       sync.RWMutex
 	clusterRootKeys map[string]*clusterkeys.ClusterRootKey // clusterPath -> root key
+
+	// API-token signing keys (derived from PSK at join, protected by
+	// apiTokenKeyMu). Domain-separated from the root key; used to sign/verify
+	// API bearer tokens (M2). Derived alongside root+HMAC BEFORE the raw PSK is
+	// zeroed, since DeriveAPITokenKey needs the PSK.
+	apiTokenKeyMu sync.RWMutex
+	apiTokenKeys  map[string]*clusterkeys.APITokenKey // clusterPath -> API-token key
 
 	// Node keys manager for per-cluster keys
 	nodeKeyManager *nodekeys.Manager
@@ -136,6 +156,10 @@ type Authenticator struct {
 	staleCheckInterval    time.Duration
 	maxStaleDuration      time.Duration
 
+	// Step-2 mesh-readiness gate config (Layer 3, O13)
+	step2MeshWaitTimeout  time.Duration
+	step2MeshPollInterval time.Duration
+
 	// Rate limiting
 	rateLimiter *ratelimit.Limiter
 
@@ -144,6 +168,12 @@ type Authenticator struct {
 
 	// Testing flags
 	rejectAllAuth bool // When true, always reject incoming auth announcements
+
+	// Operator-supplied node identity + capabilities. Populated on the
+	// outbound JoinRequest so vouchers + downstream phonebook entries
+	// can display the friendly name and CPU/memory the operator brought.
+	nodeName     string
+	capabilities *authpb.Capabilities
 
 	// Lifecycle
 	parentCtx context.Context // Set via WithContext option
@@ -263,9 +293,47 @@ func WithSessionStaleThreshold(d time.Duration) Option {
 }
 
 // WithStaleCheckInterval sets the interval for checking session staleness.
+// WithNodeName sets the operator-assigned friendly name that travels
+// inside JoinRequest.Capabilities.Metadata["node_name"]. Used by
+// downstream phonebook subscribers + the CLI to display "node1" instead
+// of the bare peer ID.
+func WithNodeName(name string) Option {
+	return func(a *Authenticator) {
+		a.nodeName = name
+	}
+}
+
+// WithCapabilities sets the resource capabilities (CPU cores, memory MB,
+// disk GB, datacenter, tags) the joining node announces. The voucher
+// stores this on the phonebook entry it creates for the new member.
+// When nil, the JoinRequest carries no capabilities (CLI will show 0).
+func WithCapabilities(caps *authpb.Capabilities) Option {
+	return func(a *Authenticator) {
+		a.capabilities = caps
+	}
+}
+
 func WithStaleCheckInterval(d time.Duration) Option {
 	return func(a *Authenticator) {
 		a.staleCheckInterval = d
+	}
+}
+
+// WithStep2MeshWaitTimeout sets how long publishStep2 waits for the auth
+// topic's gossipsub mesh to have at least one peer before the first
+// new_member publish (Layer 3, O13). Publishes anyway on timeout so joins
+// never stall. Set to 0 to disable the gate entirely.
+func WithStep2MeshWaitTimeout(d time.Duration) Option {
+	return func(a *Authenticator) {
+		a.step2MeshWaitTimeout = d
+	}
+}
+
+// WithStep2MeshPollInterval sets how often publishStep2 re-checks the mesh
+// peer count while waiting for readiness.
+func WithStep2MeshPollInterval(d time.Duration) Option {
+	return func(a *Authenticator) {
+		a.step2MeshPollInterval = d
 	}
 }
 
@@ -275,6 +343,7 @@ func New(opts ...Option) *Authenticator {
 		logger:                zap.NewNop(),
 		hmacKeys:              make(map[string][]byte),
 		clusterRootKeys:       make(map[string]*clusterkeys.ClusterRootKey),
+		apiTokenKeys:          make(map[string]*clusterkeys.APITokenKey),
 		authTopics:            make(map[string]*pubsub.Topic),
 		sessions:              make(map[string]*Session),
 		pendingAuth:           make(map[string]*PendingAuth),
@@ -283,6 +352,8 @@ func New(opts ...Option) *Authenticator {
 		sessionStaleThreshold: DefaultSessionStaleThreshold,
 		staleCheckInterval:    DefaultStaleCheckInterval,
 		maxStaleDuration:      DefaultMaxStaleDuration,
+		step2MeshWaitTimeout:  DefaultStep2MeshWaitTimeout,
+		step2MeshPollInterval: DefaultStep2MeshPollInterval,
 		rateLimiter:           ratelimit.NewLimiter(DefaultAuthRateLimit, DefaultAuthRateWindow),
 		messageDedup:          NewMessageDedup(MaxMessageAge, MaxMessageAge/3),
 	}
@@ -380,6 +451,13 @@ func (a *Authenticator) SetClusterPSK(clusterPath string, psk []byte) error {
 		return fmt.Errorf("failed to derive HMAC key: %w", err)
 	}
 
+	// Derive the API-token signing key from PSK (M2) — must happen BEFORE the
+	// PSK is zeroed below, since it is a separate HKDF derivation off the PSK.
+	apiTokenKey, err := clusterkeys.DeriveAPITokenKey(psk, clusterPath)
+	if err != nil {
+		return fmt.Errorf("failed to derive API token key: %w", err)
+	}
+
 	// Zero the raw PSK — we no longer need it after deriving keys
 	for i := range psk {
 		psk[i] = 0
@@ -393,7 +471,21 @@ func (a *Authenticator) SetClusterPSK(clusterPath string, psk []byte) error {
 	a.clusterRootKeys[clusterPath] = rootKey
 	a.rootKeyMu.Unlock()
 
+	a.apiTokenKeyMu.Lock()
+	a.apiTokenKeys[clusterPath] = apiTokenKey
+	a.apiTokenKeyMu.Unlock()
+
 	return nil
+}
+
+// GetAPITokenKey returns the API-token signing key for a cluster, or false when
+// this node has not joined that cluster. Used to sign (mint) and verify API
+// bearer tokens offline (M2).
+func (a *Authenticator) GetAPITokenKey(clusterPath string) (*clusterkeys.APITokenKey, bool) {
+	a.apiTokenKeyMu.RLock()
+	defer a.apiTokenKeyMu.RUnlock()
+	key, ok := a.apiTokenKeys[clusterPath]
+	return key, ok
 }
 
 // GetHMACKey returns the derived HMAC key for a cluster's challenge-response protocol.
@@ -805,11 +897,12 @@ func (a *Authenticator) Authenticate(ctx context.Context, clusterPath string, ta
 
 	// Send JoinRequest
 	joinReq := &authpb.JoinRequest{
-		NodeId:      a.host.ID().String(),
-		ClusterPath: clusterPath,
-		Addresses:   addrs,
-		Nonce:       nonce,
-		PublicKey:   pubKeyBytes,
+		NodeId:       a.host.ID().String(),
+		ClusterPath:  clusterPath,
+		Addresses:    addrs,
+		Nonce:        nonce,
+		PublicKey:    pubKeyBytes,
+		Capabilities: a.buildCapabilities(),
 	}
 
 	if err := shared.WriteProto(stream, joinReq); err != nil {
@@ -917,6 +1010,20 @@ func (a *Authenticator) Authenticate(ctx context.Context, clusterPath string, ta
 			ClusterPath: clusterPath,
 			Members:     members,
 		})
+	}
+
+	// Flip the voucher from PendingAuth → Active immediately. The
+	// announcement we just acknowledged came over a working libp2p
+	// connection, so SWIM should be free to probe (Bug #13). The
+	// subscriber goroutine consuming ClusterMembersReceived above is
+	// async — without this explicit hop the voucher would sit in
+	// PendingAuth for the SWIM grace window.
+	if a.phonebook != nil {
+		if err := a.phonebook.SetStatus(targetPeer.String(), clusterPath, phonebook.NodeStatusEnum.Active()); err != nil {
+			a.logger.Debug("failed to promote voucher to active",
+				zap.String("voucher", targetPeer.String()),
+				zap.Error(err))
+		}
 	}
 
 	// Create and store session
@@ -1096,11 +1203,12 @@ func (a *Authenticator) handleClusterJoinRequest(req events.ClusterJoinRequested
 		}
 
 		a.eventBus.Publish(events.NewMemberAnnounced{
-			BaseEvent:   events.NewBaseEvent(),
-			NodeID:      a.host.ID().String(),
-			ClusterPath: req.ClusterPath,
-			Addresses:   addrs,
-			PublicKey:   pubKeyBytes,
+			BaseEvent:    events.NewBaseEvent(),
+			NodeID:       a.host.ID().String(),
+			ClusterPath:  req.ClusterPath,
+			Addresses:    addrs,
+			PublicKey:    pubKeyBytes,
+			Capabilities: a.buildCapabilitiesEvent(),
 		})
 	}
 
@@ -1135,6 +1243,10 @@ func (a *Authenticator) bootstrapAndAuthenticate(ctx context.Context, clusterPat
 		}
 
 		// Connect to peer
+		a.logger.Info("dialing bootstrap peer",
+			zap.String("peer", peerInfo.ID.String()),
+			zap.String("addr", peerAddr),
+			zap.String("cluster", clusterPath))
 		connectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		if err := a.host.Connect(connectCtx, *peerInfo); err != nil {
 			cancel()
@@ -1145,9 +1257,18 @@ func (a *Authenticator) bootstrapAndAuthenticate(ctx context.Context, clusterPat
 			continue
 		}
 		cancel()
+		a.logger.Info("bootstrap peer connected, requesting auth (gossipsub mesh forming, may take 5-15s)",
+			zap.String("peer", peerInfo.ID.String()),
+			zap.String("cluster", clusterPath))
 
-		// Authenticate
+		// Authenticate. Run a heartbeat in the background so operators
+		// see progress instead of silence during the gossipsub mesh
+		// formation window.
+		authStart := time.Now()
+		hbCtx, hbCancel := context.WithCancel(ctx)
+		go a.authProgressHeartbeat(hbCtx, clusterPath, peerInfo.ID.String(), authStart)
 		session, err := a.Authenticate(ctx, clusterPath, peerInfo.ID)
+		hbCancel()
 		if err != nil {
 			a.logger.Warn("failed to authenticate with bootstrap peer",
 				zap.String("peer", peerInfo.ID.String()),
@@ -1158,7 +1279,8 @@ func (a *Authenticator) bootstrapAndAuthenticate(ctx context.Context, clusterPat
 
 		a.logger.Info("authenticated with bootstrap peer",
 			zap.String("peer", peerInfo.ID.String()),
-			zap.String("cluster", clusterPath))
+			zap.String("cluster", clusterPath),
+			zap.Duration("elapsed", time.Since(authStart)))
 
 		return session, nil
 	}
@@ -1167,6 +1289,88 @@ func (a *Authenticator) bootstrapAndAuthenticate(ctx context.Context, clusterPat
 		return nil, lastErr
 	}
 	return nil, fmt.Errorf("no bootstrap peers provided")
+}
+
+// MetadataKeyNodeName is the well-known Capabilities.Metadata key
+// carrying the operator-assigned friendly node name. Defined as a
+// constant so the joiner publisher and the voucher/phonebook
+// subscriber agree on the spelling.
+const MetadataKeyNodeName = "node_name"
+
+// buildCapabilities returns the protobuf Capabilities the joiner should
+// stamp onto its outbound JoinRequest. Returns a copy with the node
+// name merged into metadata so the voucher (and downstream phonebook
+// subscribers) see it without needing a proto schema change.
+func (a *Authenticator) buildCapabilities() *authpb.Capabilities {
+	if a.capabilities == nil && a.nodeName == "" {
+		return nil
+	}
+	out := &authpb.Capabilities{}
+	if a.capabilities != nil {
+		out.CpuCores = a.capabilities.CpuCores
+		out.MemoryMb = a.capabilities.MemoryMb
+		out.DiskGb = a.capabilities.DiskGb
+		out.Datacenter = a.capabilities.Datacenter
+		out.Tags = append([]string(nil), a.capabilities.Tags...)
+		if len(a.capabilities.Metadata) > 0 {
+			out.Metadata = make(map[string]string, len(a.capabilities.Metadata))
+			for k, v := range a.capabilities.Metadata {
+				out.Metadata[k] = v
+			}
+		}
+	}
+	if a.nodeName != "" {
+		if out.Metadata == nil {
+			out.Metadata = map[string]string{}
+		}
+		out.Metadata[MetadataKeyNodeName] = a.nodeName
+	}
+	return out
+}
+
+// buildCapabilitiesEvent is the events.Capabilities mirror of
+// buildCapabilities, used for the in-process publish on the first-node
+// self-add path (where the subscriber consumes events directly without
+// passing through the auth wire format).
+func (a *Authenticator) buildCapabilitiesEvent() *events.Capabilities {
+	caps := a.buildCapabilities()
+	if caps == nil {
+		return nil
+	}
+	out := &events.Capabilities{
+		CPUCores:   caps.CpuCores,
+		MemoryMB:   caps.MemoryMb,
+		DiskGB:     caps.DiskGb,
+		Datacenter: caps.Datacenter,
+		Tags:       caps.Tags,
+	}
+	if len(caps.Metadata) > 0 {
+		out.Metadata = make(map[string]string, len(caps.Metadata))
+		for k, v := range caps.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+	return out
+}
+
+// authProgressHeartbeat logs an INFO every 5 seconds while waiting for
+// the voucher's auth-complete reply so operators can see the handshake
+// is still in flight (gossipsub mesh formation can take 5-15s and is
+// otherwise invisible).
+func (a *Authenticator) authProgressHeartbeat(ctx context.Context, clusterPath, peer string, startedAt time.Time) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.logger.Info("still waiting for voucher response",
+				zap.String("peer", peer),
+				zap.String("cluster", clusterPath),
+				zap.Duration("elapsed", time.Since(startedAt)))
+		}
+	}
 }
 
 // publishJoinFailed publishes a ClusterJoinFailed event.
@@ -1217,6 +1421,17 @@ func (a *Authenticator) checkStaleSessions() {
 
 	// Emit events for newly stale sessions (outside the lock)
 	for _, clusterPath := range newlyStale {
+		// On a single-node cluster (just self in the phonebook) there
+		// is nobody to re-auth against — skip the event entirely so
+		// idle bootstrap nodes don't log every 5 minutes.
+		if a.phonebook != nil {
+			if count, err := a.phonebook.CountByCluster(clusterPath); err == nil && count <= 1 {
+				a.logger.Debug("session stale on single-node cluster, skipping re-auth",
+					zap.String("cluster", clusterPath))
+				continue
+			}
+		}
+
 		a.logger.Info("session stale, triggering re-auth",
 			zap.String("cluster", clusterPath))
 
@@ -1291,6 +1506,13 @@ func (a *Authenticator) publishAuthMessage(ctx context.Context, clusterPath, msg
 
 // publishStep2 publishes Step 2 broadcast with extended retries.
 func (a *Authenticator) publishStep2(ctx context.Context, clusterPath string, announcement *authpb.NewMemberAnnouncement) error {
+	// Layer 3 (O13): wait for the gossipsub mesh on the auth topic to have at
+	// least one peer before the first publish, so a just-joined peer whose
+	// mesh is still forming does not miss the new_member announcement. Bounded
+	// by step2MeshWaitTimeout; we publish anyway on timeout (Layers 1/2 are
+	// the backstop) so a join can never stall here.
+	a.waitForStep2Mesh(ctx, clusterPath)
+
 	cfg := shared.RetryConfig{
 		MaxRetries: Step2MaxRetries,
 		Delay:      Step2RetryDelay,
@@ -1299,6 +1521,55 @@ func (a *Authenticator) publishStep2(ctx context.Context, clusterPath string, an
 	return shared.Retry(ctx, cfg, func() error {
 		return a.publishAuthMessage(ctx, clusterPath, "new_member", announcement)
 	})
+}
+
+// waitForStep2Mesh blocks until the auth topic's gossipsub mesh has at least
+// one peer or step2MeshWaitTimeout elapses (whichever first). It never blocks
+// indefinitely and returns immediately if the gate is disabled (timeout 0),
+// the topic is missing, or a peer is already present.
+func (a *Authenticator) waitForStep2Mesh(ctx context.Context, clusterPath string) {
+	if a.step2MeshWaitTimeout <= 0 {
+		return
+	}
+
+	a.topicMu.RLock()
+	topic, ok := a.authTopics[clusterPath]
+	a.topicMu.RUnlock()
+	if !ok || topic == nil {
+		return
+	}
+
+	if len(topic.ListPeers()) > 0 {
+		return
+	}
+
+	poll := a.step2MeshPollInterval
+	if poll <= 0 {
+		poll = DefaultStep2MeshPollInterval
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, a.step2MeshWaitTimeout)
+	defer cancel()
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-waitCtx.Done():
+			a.logger.Debug("step2 mesh wait elapsed, publishing anyway",
+				zap.String("cluster", clusterPath),
+				zap.Int("peersOnTopic", len(topic.ListPeers())))
+			return
+		case <-ticker.C:
+			if len(topic.ListPeers()) > 0 {
+				a.logger.Debug("step2 mesh ready",
+					zap.String("cluster", clusterPath),
+					zap.Int("peersOnTopic", len(topic.ListPeers())))
+				return
+			}
+		}
+	}
 }
 
 // authMessageContent builds the canonical bytes for signing/verifying an AuthMessage envelope.

@@ -25,7 +25,29 @@ type CapsuleStore interface {
 // invokes when an election starts, completes, or fails.
 type LifecycleController interface {
 	StartElection(id capsule.CapsuleID) error
+	// WinElection performs the Win FSM transition (Electing → Assigned)
+	// WITHOUT recording a replica→node binding. Retained for the
+	// group-claim / compatibility path, where the binding is materialized
+	// separately by the group placement flow.
 	WinElection(id capsule.CapsuleID) error
+	// WinElectionWithBinding performs the Win FSM transition AND records
+	// the replica→node binding synchronously, so the binding is durable
+	// (visible to gravity.NodesRunningCapsule, which reads AssignReplica
+	// state) BEFORE the manager releases the in-flight local claim slot.
+	//
+	// This ordering is what lets a sibling multi-replica round — parked in
+	// waitForCapsuleClaimReleased on the same capsule's slot — re-decide
+	// against a persisted binding when the slot frees, observe this node as
+	// already running the capsule, and step aside. It replaces the previous
+	// "retain the slot across a Won election" mechanism with durable
+	// self-anti-affinity, so a re-election for the same capsule on the same
+	// node (crash/removal recovery) no longer dead-locks on a permanently
+	// held slot.
+	//
+	// O18: the frozen binding key (epoch + the winning claim's O14 score and
+	// offsetMicros) is recorded onto the durable binding via
+	// AssignReplicaWithKey so the slot is comparable across a partition heal.
+	WinElectionWithBinding(id capsule.CapsuleID, replicaID capsule.ReplicaID, nodeID string, epoch int64, claimScore float64, claimOffsetMicros int64) error
 	ElectionTimeout(id capsule.CapsuleID) error
 }
 
@@ -33,17 +55,67 @@ type LifecycleController interface {
 // bridges these onto the node event bus so the rest of the system
 // (runtime, observability) can react.
 type EventSink interface {
-	EmitWon(req Request, winnerNodeID string, score float64)
-	EmitLost(req Request, winnerNodeID string)
+	// EmitWon / EmitLost carry the winner's FROZEN O18 binding key (epoch +
+	// the winning claim's O14 score/offset). The node bridge stores the
+	// identical tuple on both the winner and every loser mirror via
+	// AssignReplicaWithKey, so the durable binding is byte-identical mesh-wide
+	// and the double-win comparator resolves without a round-trip.
+	EmitWon(req Request, winnerNodeID string, score float64, epoch int64, claimOffsetMicros int64)
+	EmitLost(req Request, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64)
 	EmitFailed(req Request, reason string)
+
+	// EmitYielded is called (O14c) when the local node briefly reported
+	// Won for the replica but stepped down during the post-hoc reconcile
+	// window after observing a strictly-better rival. winnerNodeID is the
+	// rival that won. The node bridge routes this to the runtime handler's
+	// StopContainer (via the O2 ignore-set) and re-points the replica
+	// binding to the winner. The winner's frozen O18 key is carried so the
+	// yielding node's mirror stores the identical tuple (AssignReplicaWithKey).
+	EmitYielded(req Request, winnerNodeID string, winnerScore float64, winnerEpoch int64, winnerOffsetMicros int64)
 }
 
 // noopSink is the default sink — silently drops events.
 type noopSink struct{}
 
-func (noopSink) EmitWon(Request, string, float64) {}
-func (noopSink) EmitLost(Request, string)         {}
-func (noopSink) EmitFailed(Request, string)       {}
+func (noopSink) EmitWon(Request, string, float64, int64, int64)  {}
+func (noopSink) EmitLost(Request, string, float64, int64, int64) {}
+func (noopSink) EmitFailed(Request, string)                          {}
+func (noopSink) EmitYielded(Request, string, float64, int64, int64)  {}
+
+// defaultGroupImagePullTimeout bounds the per-member image-pull window
+// the manager assumes when computing the capacity-reservation deadline.
+// 5 minutes covers typical container image sizes on a healthy network;
+// configurable via WithGroupImagePullTimeout. The actual heartbeat
+// extension based on PullProgress is deferred to Phase 10.16.
+const defaultGroupImagePullTimeout = 5 * time.Minute
+
+// defaultGroupReservationSlack is the constant slack added on top of
+// N*image_pull_timeout when computing the reservation deadline. It
+// covers fixed-cost runtime overhead (container start, healthcheck
+// settling) that does not scale with member count.
+const defaultGroupReservationSlack = 30 * time.Second
+
+// defaultTiebreakWindow is how long a node waits after publishing its
+// claim, before reporting Won, for a strictly-better rival claim (O14c
+// Layer 1). Bumped to ~1 gossipsub heartbeat (1s) so the common case
+// where propagation is fast enough resolves entirely inside the tiebreak
+// (no yield). The container has NOT started during this window — kept
+// short so happy-path placement latency stays low. Configurable via
+// WithTiebreakWindow.
+const defaultTiebreakWindow = 1 * time.Second
+
+// defaultReconcileWindow is how long a node keeps draining rival claims
+// AFTER reporting Won (O14c Layer 2). The container HAS started during
+// this window; a strictly-better rival observed here triggers a yield.
+// ~3x the tiebreak window so a claim delayed just past the tiebreak
+// deadline is still caught. Configurable via WithReconcileWindow.
+const defaultReconcileWindow = 3 * time.Second
+
+// defaultYieldStopGrace is the graceful-stop window a yield hands the
+// runtime when stopping the briefly-run container. Short because the
+// container only ran for the reconcile window and the real winner is
+// already starting its own copy. Configurable via WithYieldStopGrace.
+const defaultYieldStopGrace = 1 * time.Second
 
 // StrategyRegistry maps cluster paths to the strategy they use.
 //
@@ -94,6 +166,32 @@ type inflightEntry struct {
 	cancel context.CancelFunc
 }
 
+// groupInflightEntry tracks the state of one in-flight group election.
+// Separate from inflightEntry because a group election's key is the
+// group ID alone (no replica dimension).
+type groupInflightEntry struct {
+	cancel context.CancelFunc
+}
+
+// groupReservation records the capacity a node has tentatively committed
+// to a group while members are being pulled and started. Both the winning
+// node (which actually starts the members) and observing nodes record the
+// reservation locally: observers use it to refuse a concurrent group
+// claim that would over-commit the same node, the winner uses it as the
+// per-group deadline for the "all members must reach Running" gate.
+type groupReservation struct {
+	GroupID     capsule.CapsuleID
+	MemberIDs   []capsule.CapsuleID
+	ClusterPath string
+	NodeID      string
+	Deadline    time.Time
+	// cancel terminates the deadline watchdog goroutine. Set when the
+	// reservation is recorded; called when the reservation is cleared
+	// (either because the deadline fires or because the runtime reports
+	// every member running — wiring deferred to Phase 10.15).
+	cancel context.CancelFunc
+}
+
 // Manager is the central election orchestrator. It owns the cluster
 // election topics, dispatches incoming requests to strategies, runs the
 // distributed protocol (publish + tiebreak + timeout), and translates
@@ -107,6 +205,7 @@ type Manager struct {
 	store     CapsuleStore
 	lifecycle LifecycleController
 	sink      EventSink
+	groupSink GroupClaimSink
 	logger    *zap.Logger
 	nodeID    string
 
@@ -124,19 +223,53 @@ type Manager struct {
 	publishTimeout         time.Duration
 	electionTimeout        time.Duration
 	tiebreakWindow         time.Duration
+	reconcileWindow        time.Duration
+	yieldStopGrace         time.Duration
+	groupImagePullTimeout  time.Duration
 	perClusterTimeout      map[string]time.Duration
 
-	inflight map[inflightKey]*inflightEntry
+	inflight      map[inflightKey]*inflightEntry
+	groupInflight map[capsule.CapsuleID]*groupInflightEntry
 
-	// localClaims records which (cluster, capsule_name) pairs the local
-	// node has already published a claim for. Multi-replica elections
-	// fire in parallel; without a local guard, the best-fit node would
-	// publish a claim for every replica simultaneously. After the first
-	// successful publish this map marks the capsule as claimed so
-	// subsequent rounds on the same node short-circuit to
-	// waitForRemoteVerdict instead of publishing a duplicate claim.
-	localClaims   map[string]bool
-	localClaimsMu sync.Mutex
+	// localClaims records which capsule_id values the local node has
+	// already published a claim for. Multi-replica elections fire in
+	// parallel; without a local guard, the best-fit node would publish a
+	// claim for every replica simultaneously. After the first successful
+	// publish this map marks the capsule as claimed so subsequent rounds
+	// on the same node defer their publish.
+	//
+	// claimReleased[capsuleID] is broadcast-style channel pattern: a fresh
+	// channel is stored per capsule, closed (not deleted) when the slot is
+	// released. Any goroutine waiting for the slot watches this channel
+	// and retries on close. The closed channel is then replaced with a
+	// fresh one inside tryClaimCapsule on the next acquisition so future
+	// waiters synchronise on the new generation.
+	localClaims     map[string]bool
+	claimReleased   map[string]chan struct{}
+	localClaimsMu   sync.Mutex
+
+	// localGroupClaims dedupes parallel group-claim rounds for the same
+	// group ID on the local node. Without this guard, two concurrent
+	// HandleGroupClaimRequest calls for the same group would both
+	// publish, doubling cluster traffic and confusing the tiebreak.
+	//
+	// groupClaimReleased mirrors claimReleased for the group dimension: a
+	// fresh channel is installed per group when the slot is acquired and
+	// closed-then-deleted when the slot is released. A round parked in
+	// waitForGroupClaimReleased watches this channel and re-decides group
+	// eligibility on close — this is what lets a same-node re-election
+	// re-place a group after the prior round released its slot on Won
+	// (O5). Both maps are guarded by localGroupClaimsMu.
+	localGroupClaims   map[capsule.CapsuleID]bool
+	groupClaimReleased map[capsule.CapsuleID]chan struct{}
+	localGroupClaimsMu sync.Mutex
+
+	// pendingReservations records group capacity reservations on the
+	// local node. The winning node records its own reservation; observer
+	// nodes that received a remote winning claim also record one so a
+	// second group election cannot over-commit the same node.
+	pendingReservations   map[capsule.CapsuleID]*groupReservation
+	pendingReservationsMu sync.Mutex
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -166,6 +299,28 @@ func WithLifecycleController(lc LifecycleController) ManagerOption {
 // WithEventSink wires the sink for outcome events.
 func WithEventSink(s EventSink) ManagerOption {
 	return func(m *Manager) { m.sink = s }
+}
+
+// WithGroupClaimSink wires the sink for group-claim outcome events.
+// Used by the node bridge to publish GroupClaimWon/Lost/Failed events
+// onto the node event bus when an election round resolves.
+func WithGroupClaimSink(s GroupClaimSink) ManagerOption {
+	return func(m *Manager) { m.groupSink = s }
+}
+
+// WithGroupImagePullTimeout sets the assumed per-member image-pull
+// timeout used to compute the capacity-reservation deadline. The
+// effective deadline is N*timeout + 30s where N is the number of
+// members. Default 5 minutes.
+//
+// PullProgress-driven extension of the reservation (so genuinely slow
+// pulls do not falsely time out) is deferred to Phase 10.16.
+func WithGroupImagePullTimeout(d time.Duration) ManagerOption {
+	return func(m *Manager) {
+		if d > 0 {
+			m.groupImagePullTimeout = d
+		}
+	}
 }
 
 // WithNodeID sets the local node ID.
@@ -212,26 +367,71 @@ func WithElectionTimeout(d time.Duration) ManagerOption {
 }
 
 // WithTiebreakWindow sets how long the local winner waits after
-// publishing its claim to see if a better remote claim arrives.
+// publishing its claim to see if a better remote claim arrives. This
+// window is kept SMALL (the container has NOT started yet during it —
+// start optimistically): the O14c reconcile window bounds the
+// double-run duration afterwards.
 func WithTiebreakWindow(d time.Duration) ManagerOption {
 	return func(m *Manager) { m.tiebreakWindow = d }
+}
+
+// WithReconcileWindow sets how long the local winner keeps draining rival
+// claims AFTER reporting Won (O14c). During this window the container HAS
+// started; if a strictly-better rival claim arrives (propagation delay
+// exceeded the tiebreak window), the local node yields — stops the
+// container via the O2 ignore-set and re-points the binding to the
+// winner. Bounds the worst-case double-execution duration to this window
+// (plus gossip latency). Non-positive values are ignored (default kept).
+// Default defaultReconcileWindow (3s), ~3x the default tiebreak window.
+func WithReconcileWindow(d time.Duration) ManagerOption {
+	return func(m *Manager) {
+		if d > 0 {
+			m.reconcileWindow = d
+		}
+	}
+}
+
+// WithYieldStopGrace sets the graceful-stop window passed to the runtime
+// when a yield stops the briefly-run container (O14c). Non-positive
+// values are ignored. Default defaultYieldStopGrace (1s). Exposed as a
+// manager option for symmetry, though the grace is applied node-side; the
+// manager carries it so a single configuration surface governs the yield
+// timing. NOTE: the actual StopContainer grace is applied by the node's
+// yield subscriber, which reads its own configurable grace; this option
+// is retained for future manager-driven yield transports and documents
+// the intended default.
+func WithYieldStopGrace(d time.Duration) ManagerOption {
+	return func(m *Manager) {
+		if d > 0 {
+			m.yieldStopGrace = d
+		}
+	}
 }
 
 // NewManager constructs a Manager with the given default strategy and
 // options.
 func NewManager(defaultStrategy Strategy, opts ...ManagerOption) *Manager {
 	m := &Manager{
-		registry:          NewStrategyRegistry(defaultStrategy),
-		logger:            zap.NewNop(),
-		sink:              noopSink{},
-		topics:            make(map[string]*ClusterTopic),
-		inflight:          make(map[inflightKey]*inflightEntry),
-		localClaims:       make(map[string]bool),
-		perClusterCalc:    make(map[string]*gravity.Calculator),
-		perClusterTimeout: make(map[string]time.Duration),
-		publishTimeout:    3 * time.Second,
-		electionTimeout:   10 * time.Second,
-		tiebreakWindow:    300 * time.Millisecond,
+		registry:              NewStrategyRegistry(defaultStrategy),
+		logger:                zap.NewNop(),
+		sink:                  noopSink{},
+		groupSink:             noopGroupSink{},
+		topics:                make(map[string]*ClusterTopic),
+		inflight:              make(map[inflightKey]*inflightEntry),
+		groupInflight:         make(map[capsule.CapsuleID]*groupInflightEntry),
+		localClaims:           make(map[string]bool),
+		claimReleased:         make(map[string]chan struct{}),
+		localGroupClaims:      make(map[capsule.CapsuleID]bool),
+		groupClaimReleased:    make(map[capsule.CapsuleID]chan struct{}),
+		pendingReservations:   make(map[capsule.CapsuleID]*groupReservation),
+		perClusterCalc:        make(map[string]*gravity.Calculator),
+		perClusterTimeout:     make(map[string]time.Duration),
+		publishTimeout:        3 * time.Second,
+		electionTimeout:       10 * time.Second,
+		tiebreakWindow:        defaultTiebreakWindow,
+		reconcileWindow:       defaultReconcileWindow,
+		yieldStopGrace:        defaultYieldStopGrace,
+		groupImagePullTimeout: defaultGroupImagePullTimeout,
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -381,12 +581,29 @@ func (m *Manager) Stop() {
 		e.cancel()
 	}
 	m.inflight = make(map[inflightKey]*inflightEntry)
+	for _, e := range m.groupInflight {
+		e.cancel()
+	}
+	m.groupInflight = make(map[capsule.CapsuleID]*groupInflightEntry)
 	topics := make([]*ClusterTopic, 0, len(m.topics))
 	for _, t := range m.topics {
 		topics = append(topics, t)
 	}
 	m.topics = make(map[string]*ClusterTopic)
 	m.mu.Unlock()
+
+	// Cancel every reservation watchdog. The reservation map is held
+	// behind its own mutex; cancelling under that lock is safe because
+	// the watchdogs only need the cancel function to exit, not any
+	// manager-wide state.
+	m.pendingReservationsMu.Lock()
+	for id, r := range m.pendingReservations {
+		if r.cancel != nil {
+			r.cancel()
+		}
+		delete(m.pendingReservations, id)
+	}
+	m.pendingReservationsMu.Unlock()
 
 	m.wg.Wait()
 	for _, t := range topics {
@@ -469,6 +686,14 @@ func (m *Manager) runElection(ctx context.Context, req Request, c *capsule.Capsu
 	claimsCh, failuresCh, cancelListen := topic.Listen(string(req.CapsuleID), req.ReplicaID, 16)
 	defer cancelListen()
 
+	// O18 round term: the election term this round bids for the replica slot,
+	// read ONCE at round start from durable state. First placement bids 1; a
+	// crash re-election of a slot at term T bids T+1 so the live replacement
+	// supersedes the corpse's persisted binding. Partition: both sides seed
+	// from the last common epoch and bid the same term, so the tiebreak falls
+	// to the frozen O14 key — deterministic on both sides.
+	roundTerm := observedEpoch(c, req.ReplicaID) + 1
+
 	calc := m.calculatorFor(req.ClusterPath)
 	decision := strategy.Decide(ctx, req, c, calc, m.provider)
 
@@ -490,16 +715,44 @@ func (m *Manager) runElection(ctx context.Context, req Request, c *capsule.Capsu
 
 	// Self-anti-affinity short-circuit for multi-replica capsules. If
 	// this node has already published a claim for another replica of
-	// the same capsule in this manager's lifetime, give up and wait
-	// for the remote verdict. This guard is what prevents the
-	// best-fit node from winning every replica of a multi-replica
-	// capsule in a parallel fire.
+	// the same capsule, wait for that claim's outcome before deciding.
+	//
+	// On Win the slot is released (in report) only AFTER the winner
+	// binding is made durable, so when this parked round unblocks and
+	// re-decides eligibility below, gravity.NodesRunningCapsule already
+	// reports this node as running the capsule and the re-decide returns
+	// ineligible — the round steps aside. On Lose/Failed the slot is
+	// released with no binding, so this round retries the publish itself
+	// and the same node can take a different replica when its earlier
+	// sibling didn't win.
+	//
+	// This is what prevents the best-fit node from winning every replica
+	// of a multi-replica capsule in a parallel fire — via durable
+	// placement state rather than a slot retained across a Won election.
 	if m.hasLocalClaim(req.CapsuleID) {
-		m.logger.Debug("local node already claimed this capsule; stepping aside",
+		m.logger.Debug("local node has in-flight claim for this capsule; awaiting outcome",
 			zap.String("capsule_id", string(req.CapsuleID)),
 			zap.String("replica_id", req.ReplicaID))
-		m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
-		return
+		if !m.waitForCapsuleClaimReleased(ctx, req.CapsuleID, deadline) {
+			// Sibling round won (or context cancelled / deadline hit) —
+			// step aside. The remote verdict listener will report Lost
+			// when a peer's claim arrives, or Failed on overall timeout.
+			m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
+			return
+		}
+		// Slot released — sibling round lost or failed. Re-evaluate
+		// eligibility against the latest store state: if a sibling
+		// already recorded this node as a runner of this capsule, we
+		// must not publish again. Recomputing decision is cheap.
+		decision = strategy.Decide(ctx, req, c, calc, m.provider)
+		if !decision.Eligible {
+			m.logger.Debug("no longer eligible after sibling round resolved; awaiting remote verdict",
+				zap.String("capsule_id", string(req.CapsuleID)),
+				zap.String("replica_id", req.ReplicaID),
+				zap.String("reason", decision.Reason))
+			m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
+			return
+		}
 	}
 
 	// Ours is eligible — wait until PublishAt, but if a better remote
@@ -508,43 +761,89 @@ func (m *Manager) runElection(ctx context.Context, req Request, c *capsule.Capsu
 	if wait > 0 {
 		select {
 		case <-ctx.Done():
-			m.report(req, OutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case f := <-failuresCh:
-			m.report(req, OutcomeEnum.Failed(), "", 0, "remote failure: "+f.Reason)
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "remote failure: "+f.Reason)
 			return
 		case rival := <-claimsCh:
-			if isBetter(rival, decision, m.nodeID) {
-				m.report(req, OutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, "")
+			if isBetter(rival, decision, roundTerm, m.nodeID) {
+				m.report(req, OutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, rival.ReplicaEpoch, rival.OffsetMicros, "")
 				return
 			}
 			// We still believe we win — fall through and publish anyway.
 		case <-time.After(wait):
 		case <-time.After(time.Until(deadline)):
-			m.report(req, OutcomeEnum.Failed(), "", 0, "election timeout")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "election timeout")
 			return
 		}
 	}
 
 	// Reserve the local claim slot before publishing. If another
-	// goroutine beat us to it, fall back to waitForRemoteVerdict —
-	// that round will see our own claim and resolve as OutcomeLost.
-	if !m.tryClaimCapsule(req.CapsuleID) {
-		m.logger.Debug("local claim slot taken while waiting; stepping aside",
+	// goroutine on this node beat us to it, wait for that sibling's
+	// outcome. On release we re-evaluate eligibility and retry the
+	// publish — that's what lets a node pick up a different replica
+	// after its earlier sibling round lost.
+	for !m.tryClaimCapsule(req.CapsuleID) {
+		m.logger.Debug("local claim slot taken while waiting; awaiting sibling outcome",
 			zap.String("capsule_id", string(req.CapsuleID)),
 			zap.String("replica_id", req.ReplicaID))
-		m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
-		return
+		if !m.waitForCapsuleClaimReleased(ctx, req.CapsuleID, deadline) {
+			m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
+			return
+		}
+		// Slot released — re-decide. If we are no longer eligible
+		// (sibling round won and recorded us, or rules now exclude us)
+		// fall through to waiting for the remote verdict.
+		decision = strategy.Decide(ctx, req, c, calc, m.provider)
+		if !decision.Eligible {
+			m.logger.Debug("no longer eligible after sibling round resolved; awaiting remote verdict",
+				zap.String("capsule_id", string(req.CapsuleID)),
+				zap.String("replica_id", req.ReplicaID),
+				zap.String("reason", decision.Reason))
+			m.waitForRemoteVerdict(ctx, req, deadline, claimsCh, failuresCh)
+			return
+		}
 	}
 
 	publishedAt := time.Now()
+	// STABILITY INVARIANT (O14b): the tiebreak requires a strict TOTAL
+	// ORDER so exactly one node finds no rival better than itself. Every
+	// node keys the order as (score, OFFSET, nodeID) where offset is the
+	// node's own deterministic priority delay (decision.Offset). The claim
+	// we publish carries that offset (OffsetMicros); peers compare our
+	// claim's OffsetMicros against their own decision.Offset, and isBetter
+	// compares rivals against OUR ours.Offset. Because offset is a pure
+	// duration — NOT a wall-clock time — the ordering is identical on every
+	// node regardless of clock skew (O14b removes wall-clock from the
+	// tiebreak entirely; O14 previously carried the intended PublishAt,
+	// which was correct but still a wall-clock value polluted by skew on the
+	// non-anchored re-election path).
+	//
+	// TimestampMicros still carries the intended PublishAt for observability
+	// (logs/diagnostics) but is NEVER read by the tiebreak — see isBetter.
+	//
+	// This publish and the post-publish tiebreak loop (below) BOTH depend on
+	// decision.Offset being the SAME value: the field we publish here and
+	// the ours.Offset isBetter reads in the window must match. That holds
+	// because `decision` is NOT reassigned between here and the loop — the
+	// last strategy.Decide is in the CAS loop above, before this point.
+	// publishedOffsetMicros snapshots the value to make the invariant
+	// structural.
+	publishedMicros := decision.PublishAt.UnixMicro()
+	publishedOffsetMicros := decision.Offset.Microseconds()
 	claim := &electionpb.Claim{
 		CapsuleId:       string(req.CapsuleID),
 		ReplicaId:       req.ReplicaID,
 		ClusterPath:     req.ClusterPath,
 		NodeId:          m.nodeID,
 		GravityScore:    decision.Score,
-		TimestampMicros: publishedAt.UnixMicro(),
+		TimestampMicros: publishedMicros,
+		OffsetMicros:    publishedOffsetMicros,
+		// O18: bid the round term. Peers key isBetter on this epoch FIRST, so
+		// a claim carrying a higher observed term supersedes a lower one before
+		// score is consulted. Frozen onto the durable binding on the Won path.
+		ReplicaEpoch: roundTerm,
 	}
 	pubCtx, pubCancel := context.WithTimeout(ctx, m.publishTimeout)
 	if err := topic.PublishClaim(pubCtx, claim); err != nil {
@@ -557,7 +856,7 @@ func (m *Manager) runElection(ctx context.Context, req Request, c *capsule.Capsu
 			zap.String("replica_id", req.ReplicaID),
 			zap.String("cluster", req.ClusterPath),
 			zap.Error(err))
-		m.report(req, OutcomeEnum.Failed(), "", 0, "publish failed: "+err.Error())
+		m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "publish failed: "+err.Error())
 		return
 	}
 	pubCancel()
@@ -575,25 +874,115 @@ func (m *Manager) runElection(ctx context.Context, req Request, c *capsule.Capsu
 	for {
 		remaining := time.Until(tiebreakDeadline)
 		if remaining <= 0 {
-			m.report(req, OutcomeEnum.Won(), m.nodeID, decision.Score, "")
+			m.report(req, OutcomeEnum.Won(), m.nodeID, decision.Score, roundTerm, publishedOffsetMicros, "")
+			m.reconcileAfterWin(ctx, req, decision, roundTerm, claimsCh)
 			return
 		}
 		select {
 		case <-ctx.Done():
-			m.report(req, OutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case rival := <-claimsCh:
-			if isBetter(rival, decision, m.nodeID) {
+			if isBetter(rival, decision, roundTerm, m.nodeID) {
 				// We published but lost to a better rival. Release
 				// the local claim slot so a later round (if any) can
 				// retry on this node.
 				m.releaseCapsuleClaim(req.CapsuleID)
-				m.report(req, OutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, "")
+				m.report(req, OutcomeEnum.Lost(), rival.NodeId, rival.GravityScore, rival.ReplicaEpoch, rival.OffsetMicros, "")
 				return
 			}
 			// Worse rival; ignore and keep waiting.
 		case <-time.After(remaining):
-			m.report(req, OutcomeEnum.Won(), m.nodeID, decision.Score, "")
+			m.report(req, OutcomeEnum.Won(), m.nodeID, decision.Score, roundTerm, publishedOffsetMicros, "")
+			m.reconcileAfterWin(ctx, req, decision, roundTerm, claimsCh)
+			return
+		}
+	}
+}
+
+// dropInflightForReconcile removes the in-flight dedup entry for this
+// round BEFORE the reconcile window begins (O14c). report(Won) has already
+// fired, so this round is logically finished from a dedup standpoint; the
+// reconcile phase only observes late rivals. Holding the in-flight slot
+// across the reconcile window would DEDUP a legitimately-new re-election
+// (e.g. crash recovery: the container is removed during the reconcile
+// window, onContainerCrash fires ElectionRequested, and HandleRequest
+// would drop it as "already in flight" → deadlock). Dropping the entry
+// here lets a fresh round dispatch immediately while this goroutine keeps
+// draining claimsCh. The goroutine's deferred removeInflight is idempotent,
+// so the double removal is safe.
+func (m *Manager) dropInflightForReconcile(req Request) {
+	m.removeInflight(inflightKey{CapsuleID: req.CapsuleID, ReplicaID: req.ReplicaID})
+}
+
+// reconcileAfterWin is the O14c post-hoc yield window. It runs AFTER
+// report(Won) — the container has been asked to start via EmitWon — and
+// keeps draining rival claims for reconcileWindow. If a strictly-better
+// rival claim arrives (its gossip was delayed past the tiebreak window,
+// which is why two nodes could both have reported Won), the local node is
+// the strictly-worse node and YIELDS: it emits an ElectionYielded event
+// that (node-side) stops the just-started container through the O2
+// ignore-set and re-points the replica binding to the winner. If the
+// window closes with no better rival, the local node is the durable
+// winner and the container keeps running.
+//
+// STABILITY INVARIANT (O14/O14c): the comparison uses isBetter VERBATIM
+// against the SAME published `decision` (never a second comparator, never
+// a reassigned decision — `decision` is not mutated after publish). Under
+// the O14 strict total order, for any two distinct nodes' claims EXACTLY
+// ONE satisfies isBetter(other, self): the true winner never yields (no
+// rival is strictly better than it), the true loser always yields.
+// Both-yield and nobody-yield are impossible.
+//
+// Anti-flap: yielding is TERMINAL. The function returns after emitting the
+// yield; it never re-enters reconcile and the round never re-elects off
+// the yield (the yield-stop routes through the ignore-set so it does not
+// trigger onContainerCrash → re-election).
+func (m *Manager) reconcileAfterWin(ctx context.Context, req Request, decision Decision, roundTerm int64, claimsCh <-chan *electionpb.Claim) {
+	// Drop the in-flight dedup slot so a fresh re-election (crash recovery,
+	// scale) is not deduped while this goroutine drains late rivals.
+	m.dropInflightForReconcile(req)
+	if m.reconcileWindow <= 0 {
+		return
+	}
+	deadline := time.Now().Add(m.reconcileWindow)
+	m.logger.Debug("reconcile-after-win window opened",
+		zap.String("capsule_id", string(req.CapsuleID)),
+		zap.String("replica_id", req.ReplicaID),
+		zap.Duration("window", m.reconcileWindow))
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			m.logger.Debug("reconcile-after-win window closed; durable winner",
+				zap.String("capsule_id", string(req.CapsuleID)),
+				zap.String("replica_id", req.ReplicaID))
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case rival, ok := <-claimsCh:
+			if !ok {
+				// Listener channel closed (topic stopping / listener
+				// replaced): no more rivals can arrive. Durable winner.
+				return
+			}
+			if isBetter(rival, decision, roundTerm, m.nodeID) {
+				// We are the strictly-worse node: un-win.
+				m.logger.Info("election yielded to strictly-better rival after win (O14c)",
+					zap.String("capsule_id", string(req.CapsuleID)),
+					zap.String("replica_id", req.ReplicaID),
+					zap.String("winner", rival.NodeId),
+					zap.Float64("rival_score", rival.GravityScore),
+					zap.Float64("our_score", decision.Score))
+				m.sink.EmitYielded(req, rival.NodeId, rival.GravityScore, rival.ReplicaEpoch, rival.OffsetMicros)
+				return
+			}
+			// Worse rival: ignore and keep reconciling.
+		case <-time.After(remaining):
+			m.logger.Debug("reconcile-after-win window closed; durable winner",
+				zap.String("capsule_id", string(req.CapsuleID)),
+				zap.String("replica_id", req.ReplicaID))
 			return
 		}
 	}
@@ -613,28 +1002,28 @@ func (m *Manager) waitForRemoteVerdict(
 	for {
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			m.report(req, OutcomeEnum.Failed(), "", 0, "election timeout (no claim heard)")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "election timeout (no claim heard)")
 			return
 		}
 		select {
 		case <-ctx.Done():
-			m.report(req, OutcomeEnum.Failed(), "", 0, "context cancelled")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "context cancelled")
 			return
 		case claim, ok := <-claims:
 			if !ok {
-				m.report(req, OutcomeEnum.Failed(), "", 0, "claim channel closed")
+				m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "claim channel closed")
 				return
 			}
-			m.report(req, OutcomeEnum.Lost(), claim.NodeId, claim.GravityScore, "")
+			m.report(req, OutcomeEnum.Lost(), claim.NodeId, claim.GravityScore, claim.ReplicaEpoch, claim.OffsetMicros, "")
 			return
 		case f, ok := <-failures:
 			if !ok {
 				continue
 			}
-			m.report(req, OutcomeEnum.Failed(), "", 0, "remote failure: "+f.Reason)
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "remote failure: "+f.Reason)
 			return
 		case <-time.After(remaining):
-			m.report(req, OutcomeEnum.Failed(), "", 0, "election timeout (no claim heard)")
+			m.report(req, OutcomeEnum.Failed(), "", 0, 0, 0, "election timeout (no claim heard)")
 			return
 		}
 	}
@@ -642,17 +1031,50 @@ func (m *Manager) waitForRemoteVerdict(
 
 // isBetter returns true when rival's claim should beat the local
 // decision under the deterministic tiebreak: higher score wins, then
-// earlier timestamp, then lexicographically smaller node ID.
-func isBetter(rival *electionpb.Claim, ours Decision, ourNodeID string) bool {
-	if rival.GravityScore != ours.Score {
-		return rival.GravityScore > ours.Score
+// SMALLER offset (the node's deterministic priority delay), then
+// lexicographically smaller node ID.
+//
+// The middle key is the clock-independent offset (O14b), NOT the
+// wall-clock timestamp. offset = baseWait + slotDelay + jitter is a pure
+// duration the strategy computes; a better gravity fit yields a smaller
+// baseWait, so smaller offset = higher priority. Keying on offset rather
+// than an absolute timestamp makes the total order immune to cross-node
+// clock skew (the O14 field, intended PublishAt, was still a wall-clock
+// value). timestamp_micros is deliberately NOT consulted here — it is
+// observability-only.
+// The O18 epoch is prepended as the LEADING key: a rival that observed a
+// higher election term (e.g. a live replacement after a crash, or the winning
+// side of a partition heal) beats a lower-term claim regardless of score. Both
+// keys delegate to capsule.BindingKeyBetter so the election-time tiebreak and
+// the ingest/backstop binding comparator are the SAME total order and can
+// never disagree on who wins.
+func isBetter(rival *electionpb.Claim, ours Decision, ourEpoch int64, ourNodeID string) bool {
+	return capsule.BindingKeyBetter(
+		rival.ReplicaEpoch, rival.GravityScore, rival.OffsetMicros, rival.NodeId,
+		ourEpoch, ours.Score, ours.Offset.Microseconds(), ourNodeID,
+	)
+}
+
+// observedEpoch returns the election term currently recorded for the given
+// replica slot in the capsule's durable state, or 0 when the slot is unbound
+// or unknown. The round term is observedEpoch+1, read once at round start.
+//
+// c MUST be a snapshot whose Replicas slice is safe to read without holding the
+// capsule manager's mutex. In production m.store is the node's electionStore
+// adapter, whose Get routes through capsule.Manager.Get → snapshotUnderLock
+// (a deep copy of Replicas taken under RLock), so this read never races the
+// concurrent AssignReplica/MergeReplica writers. Do not pass a live store-owned
+// *Capsule here.
+func observedEpoch(c *capsule.Capsule, replicaID string) int64 {
+	if c == nil {
+		return 0
 	}
-	rivalTime := rival.TimestampMicros
-	ourTime := ours.PublishAt.UnixMicro()
-	if rivalTime != ourTime {
-		return rivalTime < ourTime
+	for _, r := range c.Replicas {
+		if string(r.ReplicaID) == replicaID {
+			return r.Epoch
+		}
 	}
-	return rival.NodeId < ourNodeID
+	return 0
 }
 
 // report finalizes an election with a verdict, calling the lifecycle
@@ -663,23 +1085,44 @@ func isBetter(rival *electionpb.Claim, ours Decision, ourNodeID string) bool {
 // verdict. This is how distributed failure consensus is maintained:
 // the first node to decide its round has failed publishes the failure,
 // and every peer short-circuits its own in-flight election on receipt.
-func (m *Manager) report(req Request, outcome Outcome, winner string, score float64, reason string) {
+// The winner's frozen O18 binding key (epoch + the claim's O14 score/offset)
+// is threaded through so BOTH the winner's durable binding
+// (WinElectionWithBinding) and every loser's mirror (EmitLost → the node-side
+// AssignReplicaWithKey) store the IDENTICAL tuple, never a recomputed one.
+func (m *Manager) report(req Request, outcome Outcome, winner string, score float64, epoch int64, offsetMicros int64, reason string) {
 	switch outcome {
 	case OutcomeEnum.Won():
-		if err := m.lifecycle.WinElection(req.CapsuleID); err != nil {
-			m.logger.Warn("WinElection failed",
+		// Make the winner binding durable BEFORE releasing the local claim
+		// slot. winner == m.nodeID on the Won path (we only report Won for
+		// our own claim). WinElectionWithBinding drives the FSM
+		// (Electing → Assigned) and persists the replica→node binding via
+		// AssignReplicaWithKey, freezing the round term + O14 key so the
+		// binding is comparable across a partition heal (O18).
+		if err := m.lifecycle.WinElectionWithBinding(req.CapsuleID, capsule.ReplicaID(req.ReplicaID), winner, epoch, score, offsetMicros); err != nil {
+			m.logger.Warn("WinElectionWithBinding failed",
 				zap.String("capsule_id", string(req.CapsuleID)),
+				zap.String("replica_id", req.ReplicaID),
 				zap.Error(err))
 		}
-		m.sink.EmitWon(req, winner, score)
+		// Release the local claim slot only AFTER the binding above is
+		// durable. Order is load-bearing: a sibling multi-replica round is
+		// parked in waitForCapsuleClaimReleased on this slot; it can only
+		// re-decide eligibility once the slot frees, and by then the binding
+		// is persisted, so it observes this node as already running the
+		// capsule and steps aside. Releasing here (instead of retaining the
+		// slot across a Won election as before) is what unblocks a
+		// re-election for the same capsule on the same node after a crash.
+		m.releaseCapsuleClaim(req.CapsuleID)
+		m.sink.EmitWon(req, winner, score, epoch, offsetMicros)
 		m.logger.Info("election won",
 			zap.String("capsule_id", string(req.CapsuleID)),
 			zap.String("replica_id", req.ReplicaID),
 			zap.String("winner", winner),
-			zap.Float64("score", score))
+			zap.Float64("score", score),
+			zap.Int64("epoch", epoch))
 
 	case OutcomeEnum.Lost():
-		m.sink.EmitLost(req, winner)
+		m.sink.EmitLost(req, winner, score, epoch, offsetMicros)
 		m.logger.Info("election lost",
 			zap.String("capsule_id", string(req.CapsuleID)),
 			zap.String("replica_id", req.ReplicaID),
@@ -766,8 +1209,8 @@ func (m *Manager) hasLocalClaim(id capsule.CapsuleID) bool {
 
 // tryClaimCapsule atomically sets the local claim flag for a capsule
 // and returns true if this caller was the one who set it. Subsequent
-// callers for the same capsule receive false and must fall through to
-// waitForRemoteVerdict.
+// callers for the same capsule receive false; they should wait via
+// waitForCapsuleClaimReleased before retrying or stepping aside.
 func (m *Manager) tryClaimCapsule(id capsule.CapsuleID) bool {
 	m.localClaimsMu.Lock()
 	defer m.localClaimsMu.Unlock()
@@ -775,16 +1218,70 @@ func (m *Manager) tryClaimCapsule(id capsule.CapsuleID) bool {
 		return false
 	}
 	m.localClaims[string(id)] = true
+	// Install (or reset) the release channel for this generation. Any
+	// previous waiters were unblocked by the most recent release; the new
+	// channel is what the next set of waiters will park on.
+	if _, ok := m.claimReleased[string(id)]; !ok {
+		m.claimReleased[string(id)] = make(chan struct{})
+	}
 	return true
 }
 
 // releaseCapsuleClaim clears the local claim flag for a capsule so a
 // later round can retry. Called when a publish fails or the node ends
 // up losing the round after publishing (rival with better score).
+//
+// Closing the per-capsule release channel wakes every goroutine
+// currently blocked in waitForCapsuleClaimReleased. The channel is
+// dropped from the map; the next tryClaimCapsule that succeeds will
+// allocate a fresh one for the next generation of waiters.
 func (m *Manager) releaseCapsuleClaim(id capsule.CapsuleID) {
 	m.localClaimsMu.Lock()
 	defer m.localClaimsMu.Unlock()
 	delete(m.localClaims, string(id))
+	if ch, ok := m.claimReleased[string(id)]; ok {
+		close(ch)
+		delete(m.claimReleased, string(id))
+	}
+}
+
+// waitForCapsuleClaimReleased blocks until the local claim slot for
+// capsule id is released, ctx is cancelled, or the deadline passes.
+// Returns true when the slot was released (caller may retry); false on
+// cancellation or timeout (caller should step aside).
+//
+// The wait is broadcast: every goroutine parked here for the same
+// capsule wakes when the slot is released. Each then retries
+// tryClaimCapsule independently — only one will succeed and the
+// remainder will park again on the next generation channel.
+func (m *Manager) waitForCapsuleClaimReleased(ctx context.Context, id capsule.CapsuleID, deadline time.Time) bool {
+	m.localClaimsMu.Lock()
+	if !m.localClaims[string(id)] {
+		// Already released between the caller's tryClaim and this wait.
+		m.localClaimsMu.Unlock()
+		return true
+	}
+	ch, ok := m.claimReleased[string(id)]
+	if !ok {
+		// Defensive: the holder didn't install a channel. Treat as
+		// released so the caller retries immediately.
+		m.localClaimsMu.Unlock()
+		return true
+	}
+	m.localClaimsMu.Unlock()
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ch:
+		return true
+	case <-time.After(remaining):
+		return false
+	}
 }
 
 // ForgetCapsule removes every piece of Manager-local state associated
@@ -796,4 +1293,36 @@ func (m *Manager) releaseCapsuleClaim(id capsule.CapsuleID) {
 // entries are silently ignored.
 func (m *Manager) ForgetCapsule(id capsule.CapsuleID) {
 	m.releaseCapsuleClaim(id)
+	m.releaseLocalGroupClaim(id)
+	m.clearReservation(id)
+}
+
+// CancelGroupInFlight cancels any in-flight group election round for
+// the given group. Used by the capsule handler's node-failure path:
+// when the failed node was the group's reservation holder, the
+// follow-up GroupReelectionRequested must not be deduped by the
+// still-running original round. Idempotent for groups with no
+// in-flight entry.
+func (m *Manager) CancelGroupInFlight(id capsule.CapsuleID) {
+	m.mu.Lock()
+	entry, ok := m.groupInflight[id]
+	if ok {
+		delete(m.groupInflight, id)
+	}
+	m.mu.Unlock()
+	if ok && entry.cancel != nil {
+		entry.cancel()
+	}
+}
+
+// HasGroupInFlight reports whether a group election round for the given
+// group is currently in flight. Used by tests (and the node handler's
+// same-node re-election coordination) to ensure a prior round has fully
+// drained before a re-election is re-fired, so the re-fire is not deduped
+// by the still-running original round.
+func (m *Manager) HasGroupInFlight(id capsule.CapsuleID) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.groupInflight[id]
+	return ok
 }

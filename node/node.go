@@ -14,25 +14,30 @@ import (
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
 	"go.uber.org/zap"
 
 	"github.com/tareksalem/falak/capsule"
 	"github.com/tareksalem/falak/election"
-	falakrt "github.com/tareksalem/falak/runtime"
-	"github.com/tareksalem/falak/shared"
-	"github.com/tareksalem/falak/shared/secrets"
-	"github.com/tareksalem/falak/snapshot"
 	"github.com/tareksalem/falak/election/delay"
 	"github.com/tareksalem/falak/election/gravity"
+	"github.com/tareksalem/falak/network/proxy"
 	"github.com/tareksalem/falak/node/auth"
 	"github.com/tareksalem/falak/node/auth/certs"
+	"github.com/tareksalem/falak/node/auth/clusterkeys"
 	"github.com/tareksalem/falak/node/health"
 	"github.com/tareksalem/falak/node/internal/events"
 	"github.com/tareksalem/falak/node/metrics"
 	"github.com/tareksalem/falak/node/phonebook"
+	"github.com/tareksalem/falak/node/reliability"
+	"github.com/tareksalem/falak/node/reservation"
 	nodesync "github.com/tareksalem/falak/node/sync"
+	falakrt "github.com/tareksalem/falak/runtime"
+	"github.com/tareksalem/falak/shared"
+	"github.com/tareksalem/falak/shared/secrets"
+	"github.com/tareksalem/falak/snapshot"
 )
 
 // NodeState represents the lifecycle state of a node.
@@ -115,6 +120,11 @@ type Node struct {
 	// Identity (set during Start)
 	id peer.ID
 
+	// startedAt records when Start() successfully transitioned the
+	// node to Running. Exposed via StartedAt() so the API surface can
+	// report uptime measured from node-start, not API-start.
+	startedAt time.Time
+
 	// Networking (set during Start)
 	host   host.Host
 	pubsub *pubsub.PubSub
@@ -126,6 +136,13 @@ type Node struct {
 	authenticator       *auth.Authenticator
 	syncer              *nodesync.Syncer
 	reauthSubscriber    *auth.ReauthSubscriber
+
+	// reconnector actively re-dials known-but-disconnected cluster peers
+	// (and permanent --bootstrap seeds) and drives their re-authentication
+	// via the ReauthWithPeerRequested event. Closes the O1 partition gap
+	// where a restarted seed node dials nobody and its former peers never
+	// re-dial it. Created at Start, stopped in cleanup before host.Close.
+	reconnector *Reconnector
 
 	// Health: ping handler (registered at Start, shared across clusters)
 	pingHandler *health.PingHandler
@@ -139,6 +156,17 @@ type Node struct {
 	// as the node joins it). Powers the election gravity calculator.
 	metricsManager *metrics.Manager
 
+	// Execution-reliability tracker (created at Start). Subscribes to the
+	// event bus for capsule lifecycle outcomes and maintains the decayed
+	// execution-reliability score read by the election gravity calculator.
+	reliabilityTracker *reliability.Tracker
+
+	// reservationTracker records replicas this node has WON but not yet
+	// observed Running and exposes the aggregate resource debit to the
+	// election gravity provider, so a burst of distinct deploys does not herd
+	// onto one node (reservation-aware gravity, M1).
+	reservationTracker *reservation.Tracker
+
 	// Election manager (created at Start, joins each cluster's election
 	// topic as the node joins them). Decides which node runs each capsule
 	// replica via the configured strategy.
@@ -150,9 +178,31 @@ type Node struct {
 	runtimeHandler   *falakrt.Handler
 	containerRuntime falakrt.Runtime // injected via WithRuntime option
 
+	// Network handler (created at Start when network.enabled=true and
+	// a NetworkManagerFactory is wired). Bridges node event bus to the
+	// per-cluster network.Manager. Tests omit the factory and the
+	// handler short-circuits to a no-op.
+	networkHandler        *NetworkHandler
+	networkConfig         NetworkConfig
+	networkManagerFactory NetworkManagerFactory
+	networkConfigured     bool
+
+	// Service handler (created at Start when service.enabled=true).
+	// Owns the service.Manager, gossip publisher/subscriber, and the
+	// proxy manager. Default disabled — opt in via WithServiceConfig.
+	serviceHandler    *ServiceHandler
+	serviceConfig     ServiceConfig
+	serviceConfigured bool
+
 	// Snapshot store + discovery (created alongside runtime handler).
 	snapshotStore     *snapshot.Store
+	snapshotGC        *snapshot.Collector
 	snapshotDiscovery *snapshot.Discovery
+	// Snapshot replication mesh (O11 HA fast-restart). Created on first
+	// cluster join (needs the cluster-scoped gossip topic). nil on
+	// runtime-less nodes.
+	snapshotReplicator *snapshot.Replicator
+	snapshotReconciler *snapshotReconciler
 
 	// Secrets encryption key (derived from PSK on cluster join).
 	// Used to decrypt registry credentials at container start.
@@ -170,13 +220,19 @@ type Node struct {
 
 	// Testing flags
 	rejectAllAuth bool
+
+	// placementRetryCap, when set positive, overrides the capsule
+	// handler's default same-node group placement retry cap. Used by
+	// integration tests that need to drive cap exhaustion with a
+	// small node count.
+	placementRetryCap int
 }
 
 // ClusterConfig holds configuration for joining a cluster.
 type ClusterConfig struct {
-	Path           string                  // region/datacenter/cluster
-	PSK            []byte                  // Pre-shared key for authentication
-	BootstrapPeers []string                // Multiaddrs of bootstrap peers
+	Path           string                   // region/datacenter/cluster
+	PSK            []byte                   // Pre-shared key for authentication
+	BootstrapPeers []string                 // Multiaddrs of bootstrap peers
 	Certificates   *certs.ClusterCertConfig // nil = auto mode, set = external CA mode
 
 	// Orbits is the list of orbits to subscribe to in this cluster.
@@ -290,6 +346,53 @@ func WithShutdownTimeout(d time.Duration) Option {
 func WithLogger(logger *zap.Logger) Option {
 	return func(n *Node) {
 		n.logger = logger
+	}
+}
+
+// WithPlacementRetryCap overrides the same-node group placement
+// retry cap on the embedded CapsuleHandler. Non-positive values are
+// ignored. Exposed for integration tests that need to drive cap
+// exhaustion deterministically with a small node count.
+func WithPlacementRetryCap(n int) Option {
+	return func(node *Node) {
+		if n > 0 {
+			node.placementRetryCap = n
+		}
+	}
+}
+
+// WithNetworkConfig wires the per-cluster network subsystem
+// configuration onto this node. The configuration is consumed when the
+// network handler is built in Start; calling this multiple times
+// replaces the prior value. When omitted the network subsystem stays
+// disabled regardless of WithNetworkManagerFactory.
+func WithNetworkConfig(cfg NetworkConfig) Option {
+	return func(n *Node) {
+		n.networkConfig = cfg
+		n.networkConfigured = true
+	}
+}
+
+// WithNodeNetworkManagerFactory injects the factory the network handler
+// uses to construct the underlying network.Manager. Production wires a
+// builder that pulls bridge / overlay / DNS / endpoint dependencies
+// together; tests pass a stub that returns a fake manager. Omitting it
+// leaves the network subsystem disabled even when WithNetworkConfig
+// requests it.
+func WithNodeNetworkManagerFactory(f NetworkManagerFactory) Option {
+	return func(n *Node) { n.networkManagerFactory = f }
+}
+
+// WithServiceConfig enables the Service (traffic-management) subsystem
+// on this node with the given configuration. Omit to leave the
+// subsystem off — capsules still run, but no Service control plane
+// comes up. The handler is constructed in Start after the network
+// handler so the per-group bridge gateway map is available for the
+// proxy manager to consult.
+func WithServiceConfig(cfg ServiceConfig) Option {
+	return func(n *Node) {
+		n.serviceConfig = cfg
+		n.serviceConfigured = true
 	}
 }
 
@@ -413,6 +516,7 @@ func (n *Node) Start() error {
 		phonebook.WithPhonebook(n.phonebook),
 		phonebook.WithEventBus(n.eventBus),
 		phonebook.WithSubscriberLogger(n.logger.Named("phonebook-subscriber")),
+		phonebook.WithSubscriberSelfID(n.host.ID().String()),
 	)
 	if err := n.phonebookSubscriber.Start(); err != nil {
 		n.cleanup()
@@ -430,6 +534,8 @@ func (n *Node) Start() error {
 		auth.WithDataDir(n.DataDir()),
 		auth.WithRejectAllAuth(n.rejectAllAuth),
 		auth.WithLogger(n.logger.Named("auth")),
+		auth.WithNodeName(n.name),
+		auth.WithCapabilities(sampleHostCapabilities(n.datacenter)),
 	)
 	if err := n.authenticator.Start(); err != nil {
 		n.cleanup()
@@ -468,6 +574,25 @@ func (n *Node) Start() error {
 		return fmt.Errorf("failed to start reauth subscriber: %w", err)
 	}
 
+	// 10a. Create and start the Reconnector (O1). Depends on the host,
+	// phonebook, and event bus being up (all above). It re-dials
+	// disconnected peers and publishes ReauthWithPeerRequested, which the
+	// ReauthSubscriber just started above consumes. Bootstrap seeds are
+	// added per-cluster in Join (they arrive with each ClusterConfig).
+	n.reconnector = NewReconnector(
+		WithReconnectContext(n.ctx),
+		WithReconnectHost(n.host),
+		WithReconnectPhonebook(n.phonebook),
+		WithReconnectEventBus(n.eventBus),
+		WithReconnectSelfID(n.host.ID().String()),
+		WithJoinedClustersFunc(n.JoinedClusters),
+		WithReconnectLogger(n.logger.Named("reconnector")),
+	)
+	if err := n.reconnector.Start(); err != nil {
+		n.cleanup()
+		return fmt.Errorf("failed to start reconnector: %w", err)
+	}
+
 	// 11. Create and start metrics manager — must come before the capsule
 	// handler so the gravity StateProvider has somewhere to read from.
 	if err := n.initializeMetricsManager(); err != nil {
@@ -481,20 +606,37 @@ func (n *Node) Start() error {
 		return fmt.Errorf("failed to start capsule handler: %w", err)
 	}
 
-	// 13. Create and start the election manager. Depends on metrics
-	// (state provider), capsules (lifecycle + store), pubsub, and
-	// the phonebook (for verifying election claim signatures).
-	if err := n.initializeElectionManager(); err != nil {
-		n.cleanup()
-		return fmt.Errorf("failed to start election manager: %w", err)
-	}
+	// 12a. Create and start the per-cluster NetworkHandler. The handler
+	// bridges the node event bus to the network.Manager (bridge,
+	// overlay, DNS, endpoint gossip). When the factory is unwired the
+	// handler logs a warning and skips, leaving the runtime fully
+	// functional with Podman's default networking. Must come before
+	// the runtime handler so per-group bridges exist when containers
+	// start.
+	n.initializeNetworkHandler()
 
-	// 14. Create snapshot store + discovery. Depends on the data dir
-	// and pubsub being available.
+	// 12b. Create and start the Service handler. Sits on top of the
+	// network handler so the proxy manager can see the bridge gateway
+	// map. Disabled by default — opt in via WithServiceConfig.
+	n.initializeServiceHandler()
+
+	// 13. Create snapshot store + discovery. Depends only on the data dir
+	// and pubsub being available, so it comes BEFORE the election manager:
+	// the gravity calculator wires the store as its snapshot-locality
+	// lookup, and that reference must exist at calculator construction time.
 	if n.containerRuntime != nil {
 		if err := n.initializeSnapshotStore(); err != nil {
 			n.logger.Warn("snapshot store init failed (snapshots disabled)", zap.Error(err))
 		}
+	}
+
+	// 14. Create and start the election manager. Depends on metrics
+	// (state provider), capsules (lifecycle + store), pubsub, the
+	// phonebook (for verifying election claim signatures), and the
+	// snapshot store (for the gravity snapshot-locality factor).
+	if err := n.initializeElectionManager(); err != nil {
+		n.cleanup()
+		return fmt.Errorf("failed to start election manager: %w", err)
 	}
 
 	// 15. Create and start the runtime handler. Depends on election
@@ -505,6 +647,7 @@ func (n *Node) Start() error {
 		n.initializeRuntimeHandler()
 	}
 
+	n.startedAt = time.Now()
 	n.setState(nodeStateRunning)
 	n.logger.Info("node started",
 		zap.String("id", n.id.String()),
@@ -534,6 +677,13 @@ func (n *Node) Start() error {
 // fix plan. When that work lands, replace the magic sleep with a
 // bounded wait on peer acknowledgement or a WithDrainPropagationDelay
 // configurable option.
+// Drain transitions the node into Draining state and broadcasts a
+// NodeDeparting event so peers can update their phonebooks before the
+// node actually stops. Drain does NOT call Stop — the caller is
+// responsible for sleeping a grace window (so the broadcast has time to
+// leave the wire) and then invoking Stop separately. This split lets the
+// daemon control the exact ordering and lets future drain logic (e.g.
+// stopping containers, draining services) interleave with the wait.
 func (n *Node) Drain() error {
 	n.mu.Lock()
 	if n.state != nodeStateRunning {
@@ -545,19 +695,16 @@ func (n *Node) Drain() error {
 
 	n.logger.Info("draining node — rejecting new elections and notifying peers")
 
-	// Publish a departure event so peers can re-elect immediately.
-	// NOTE: today this only reaches local subscribers; see the Drain
-	// docstring for the wider issue.
+	// Publish locally. The health monitor subscribes to this and
+	// forwards it as a ScoreUpdate{Reason:node_departing} on the
+	// health pubsub topic, so peers evict us in one gossip round
+	// instead of waiting ~16-30s for SWIM to detect silence.
 	n.eventBus.Publish(events.NodeDeparting{
-		BaseEvent:   events.NewBaseEvent(),
-		NodeID:      n.id.String(),
+		BaseEvent: events.NewBaseEvent(),
+		NodeID:    n.id.String(),
 	})
 
-	// Placeholder: once NodeDeparting is bridged to PubSub, replace
-	// this with a bounded wait on peer acknowledgement.
-	time.Sleep(500 * time.Millisecond)
-
-	return n.Stop()
+	return nil
 }
 
 // IsDraining returns true if the node is in the draining state.
@@ -598,6 +745,20 @@ func (n *Node) cleanup() {
 		n.runtimeHandler.Stop()
 	}
 
+	// Tear down the snapshot replication mesh (O11). Order: reconciler
+	// (event subscriptions) → replicator (worker pool + stream handler) →
+	// discovery (gossip consumer + query handler). Done after the runtime
+	// handler so no in-flight capture can enqueue a new replication job.
+	if n.snapshotReconciler != nil {
+		n.snapshotReconciler.Stop()
+	}
+	if n.snapshotReplicator != nil {
+		n.snapshotReplicator.Stop()
+	}
+	if n.snapshotDiscovery != nil {
+		n.snapshotDiscovery.Stop()
+	}
+
 	// Stop election handler + manager — they sit on top of capsules,
 	// metrics, and pubsub, so we tear them down before their dependencies.
 	if n.electionHandler != nil {
@@ -607,9 +768,39 @@ func (n *Node) cleanup() {
 		n.electionManager.Stop()
 	}
 
+	// Stop service handler BEFORE the network handler: the proxy
+	// listeners owned by the service subsystem bind to bridge gateway
+	// IPs that the network handler will tear down.
+	if n.serviceHandler != nil {
+		if err := n.serviceHandler.Stop(); err != nil {
+			n.logger.Warn("service handler stop returned error", zap.Error(err))
+		}
+	}
+
+	// Stop network handler BEFORE the capsule handler: bridge teardown
+	// callbacks need the event bus alive so withdraw / leave events
+	// propagate through the manager's subscriptions one last time.
+	if n.networkHandler != nil {
+		if err := n.networkHandler.Stop(); err != nil {
+			n.logger.Warn("network handler stop returned error", zap.Error(err))
+		}
+	}
+
 	// Stop capsule handler (it depends on pubsub, eventbus, phonebook)
 	if n.capsuleHandler != nil {
 		n.capsuleHandler.Stop()
+	}
+
+	// Stop the execution-reliability tracker (event subscriptions) and persist
+	// its final counters before the metrics data dir is otherwise quiesced.
+	if n.reliabilityTracker != nil {
+		n.reliabilityTracker.Stop()
+	}
+
+	// Stop the reservation tracker (event subscriptions) before the metrics
+	// subsystem quiesces; it is in-memory only so there is nothing to persist.
+	if n.reservationTracker != nil {
+		n.reservationTracker.Stop()
 	}
 
 	// Stop metrics manager (collector loop, publisher topics, subscriber goroutines).
@@ -629,6 +820,12 @@ func (n *Node) cleanup() {
 		n.pingHandler.Unregister()
 	}
 
+	// Stop the reconnector before the reauth subscriber and host: it must
+	// stop emitting re-dial + ReauthWithPeerRequested events before their
+	// consumers and the host tear down.
+	if n.reconnector != nil {
+		n.reconnector.Stop()
+	}
 	if n.reauthSubscriber != nil {
 		n.reauthSubscriber.Stop()
 	}
@@ -640,6 +837,9 @@ func (n *Node) cleanup() {
 	}
 	if n.phonebookSubscriber != nil {
 		n.phonebookSubscriber.Stop()
+	}
+	if n.snapshotGC != nil {
+		n.snapshotGC.Stop()
 	}
 	if n.snapshotStore != nil {
 		n.snapshotStore.Close()
@@ -670,6 +870,13 @@ func (n *Node) Join(ctx context.Context, cfg ClusterConfig) error {
 	// Register per-cluster cert config with authenticator if provided
 	if cfg.Certificates != nil {
 		n.authenticator.RegisterCertConfig(cfg.Path, cfg.Certificates)
+	}
+
+	// Register this cluster's --bootstrap peers as permanent reconnector
+	// seeds so a restarted seed node is re-dialed every tick even if it
+	// never appears in (or is pruned from) the phonebook.
+	if n.reconnector != nil && len(cfg.BootstrapPeers) > 0 {
+		n.reconnector.AddBootstrapSeeds(cfg.BootstrapPeers)
 	}
 
 	// Subscribe to response events
@@ -728,6 +935,11 @@ func (n *Node) Join(ctx context.Context, cfg ClusterConfig) error {
 						zap.Error(err))
 				}
 			}
+
+			// Bring up the snapshot replication mesh (O11 HA fast-restart)
+			// now that the cluster's gossip topic is available. Best-effort
+			// and idempotent: only the first cluster gets the mesh.
+			n.startSnapshotReplication(cfg.Path)
 
 			// Derive the secrets encryption key from the PSK. Same on
 			// every node in the cluster — used to decrypt registry
@@ -812,30 +1024,20 @@ func (n *Node) applyClusterElectionConfig(cfg ClusterConfig) {
 	}
 }
 
-// joinConfiguredOrbits subscribes the capsule handler to every orbit named in
-// the cluster config. It is safe to pass an empty list (no-op).
-func (n *Node) joinConfiguredOrbits(ctx context.Context, cfg ClusterConfig) error {
-	if n.capsuleHandler == nil || len(cfg.Orbits) == 0 {
+// joinConfiguredOrbits is retained only for back-compat with existing
+// `orbits:` config blocks. Capsule propagation no longer depends on
+// per-orbit subscriptions — every node joins the cluster-wide capsule
+// control plane in CapsuleHandler.SetupCluster, so the `orbits:` list is
+// now a no-op. We log it once so operators with legacy config understand
+// it has no effect rather than silently ignoring it.
+func (n *Node) joinConfiguredOrbits(_ context.Context, cfg ClusterConfig) error {
+	if len(cfg.Orbits) == 0 {
 		return nil
 	}
-
-	var firstErr error
-	for _, orbitName := range cfg.Orbits {
-		if err := n.capsuleHandler.JoinOrbit(ctx, cfg.Path, orbitName); err != nil {
-			n.logger.Error("failed to join orbit",
-				zap.String("cluster", cfg.Path),
-				zap.String("orbit", orbitName),
-				zap.Error(err))
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		n.logger.Info("subscribed to orbit",
-			zap.String("cluster", cfg.Path),
-			zap.String("orbit", orbitName))
-	}
-	return firstErr
+	n.logger.Warn("`orbits:` config is legacy and ignored — capsules now propagate on the cluster-wide control plane",
+		zap.String("cluster", cfg.Path),
+		zap.Strings("orbits", cfg.Orbits))
+	return nil
 }
 
 // createConfiguredCapsules creates every declared capsule spec on this node
@@ -994,8 +1196,28 @@ func (n *Node) PrivateKey() crypto.PrivKey {
 	return n.privateKey
 }
 
+// APITokenKey returns the cluster's API-token signing key (M2), or false when
+// this node has not joined that cluster. The API server uses it to verify
+// bearer tokens offline (and to mint the bootstrap admin token).
+func (n *Node) APITokenKey(clusterPath string) (*clusterkeys.APITokenKey, bool) {
+	if n.authenticator == nil {
+		return nil, false
+	}
+	return n.authenticator.GetAPITokenKey(clusterPath)
+}
+
+// ClusterRootKey returns the cluster's Ed25519 root key, or false when this
+// node has not joined that cluster. Used to derive the deterministic x509 TLS
+// CA + the API server's TLS leaf (M2).
+func (n *Node) ClusterRootKey(clusterPath string) (*clusterkeys.ClusterRootKey, bool) {
+	if n.authenticator == nil {
+		return nil, false
+	}
+	return n.authenticator.GetClusterRootKey(clusterPath)
+}
+
 // Capsules returns the node's capsule manager for capsule CRUD operations.
-// This is the primary entry point for the gRPC API and falakctl.
+// This is the primary entry point for the gRPC API and falak CLI.
 func (n *Node) Capsules() *capsule.Manager {
 	if n.capsuleHandler == nil {
 		return nil
@@ -1024,6 +1246,15 @@ func (n *Node) Election() *election.Manager {
 	return n.electionManager
 }
 
+// StartedAt returns the wall-clock time the node finished Start. Zero
+// time if the node hasn't started yet. Used by the API facade to report
+// uptime measured from node-start rather than API-start.
+func (n *Node) StartedAt() time.Time {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.startedAt
+}
+
 // JoinedClusters returns the list of clusters this node has joined.
 func (n *Node) JoinedClusters() []string {
 	n.mu.RLock()
@@ -1033,6 +1264,20 @@ func (n *Node) JoinedClusters() []string {
 		clusters = append(clusters, path)
 	}
 	return clusters
+}
+
+// JoinedClustersWithTime returns each joined cluster paired with the
+// wall-clock time the node finished its cluster-join sequence. Used by
+// the API facade so `falak cluster list` can show a real JoinedAt
+// instead of the zero time.
+func (n *Node) JoinedClustersWithTime() map[string]time.Time {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	out := make(map[string]time.Time, len(n.joinedClusters))
+	for path, joinedAt := range n.joinedClusters {
+		out[path] = joinedAt
+	}
+	return out
 }
 
 // initializeIdentity sets up the node's cryptographic identity. Precedence:
@@ -1096,6 +1341,62 @@ func (n *Node) initializeHost() error {
 		zap.String("id", h.ID().String()),
 		zap.Int("addrs", len(h.Addrs())))
 
+	// Register a libp2p network notifiee so we log peer connect /
+	// disconnect events as they happen. Without this, the first 5-15s
+	// of an inbound auth handshake looks silent from the voucher's
+	// side — operators can't tell if a peer dialed in or not.
+	h.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, c network.Conn) {
+			peerID := c.RemotePeer().String()
+			n.logger.Info("peer connected",
+				zap.String("peer", peerID),
+				zap.String("addr", c.RemoteMultiaddr().String()),
+				zap.String("direction", c.Stat().Direction.String()))
+
+			// Bug #24 + Bug A follow-up: if this peer left gracefully
+			// and is now reconnecting (same identity, same cluster),
+			// lift its phonebook entry out of Departed so sync + pubsub
+			// signature verification work again. We keep the cert and
+			// public key intact across departures specifically to make
+			// this transparent.
+			//
+			// We flip to PendingAuth (not Active) and let the auth
+			// handler's explicit Active-promotion paths take over after
+			// the re-auth handshake completes — same gate the fresh-join
+			// path uses (Bug #13). Without this, the Notifiee jumps
+			// straight to Active at TCP-connect time and SWIM becomes
+			// eligible to probe a peer whose re-auth is still mid-flight.
+			// On a slow gossipsub-mesh window that would falsely suspect
+			// a healthy peer.
+			if n.phonebook == nil {
+				return
+			}
+			entries, err := n.phonebook.GetByNode(peerID)
+			if err != nil {
+				return
+			}
+			for _, e := range entries {
+				if e.Status != phonebook.NodeStatusEnum.Departed() {
+					continue
+				}
+				if err := n.phonebook.SetStatus(peerID, e.ClusterPath, phonebook.NodeStatusEnum.PendingAuth()); err != nil {
+					n.logger.Warn("failed to lift departed peer on reconnect",
+						zap.String("peer", peerID),
+						zap.String("cluster", e.ClusterPath),
+						zap.Error(err))
+					continue
+				}
+				n.logger.Info("departed peer reconnected, awaiting re-auth",
+					zap.String("peer", peerID),
+					zap.String("cluster", e.ClusterPath))
+			}
+		},
+		DisconnectedF: func(_ network.Network, c network.Conn) {
+			n.logger.Info("peer disconnected",
+				zap.String("peer", c.RemotePeer().String()))
+		},
+	})
+
 	return nil
 }
 
@@ -1151,6 +1452,25 @@ func (n *Node) initializeMetricsManager() error {
 	n.logger.Debug("metrics manager initialized",
 		zap.Duration("interval", cfg.Interval),
 		zap.Bool("enabled", cfg.Enabled))
+
+	// Execution-reliability tracker: node-global, persisted alongside the
+	// metrics data dir, started here so the election provider (built later)
+	// can read its score. Failure to open the store is non-fatal — execution
+	// reliability is a soft scoring signal, so we log and continue without it
+	// (the provider then falls back to the optimistic neutral default).
+	relStore, err := reliability.OpenStore(filepath.Join(dataDir, "reliability.db"),
+		reliability.WithStoreLogger(n.logger.Named("reliability.store")))
+	if err != nil {
+		n.logger.Warn("failed to open execution reliability store; execution reliability disabled",
+			zap.Error(err))
+		return nil
+	}
+	n.reliabilityTracker = reliability.NewTracker(
+		n.id.String(), relStore, n.eventBus,
+		reliability.WithLogger(n.logger.Named("reliability")),
+	)
+	n.reliabilityTracker.Start(n.ctx)
+	n.logger.Debug("execution reliability tracker initialized")
 	return nil
 }
 
@@ -1177,7 +1497,7 @@ func (n *Node) initializeElectionManager() error {
 
 	capsMgr := n.capsuleHandler.Manager()
 	store := &electionStoreAdapter{manager: capsMgr}
-	lifecycle := &electionLifecycleAdapter{manager: capsMgr}
+	lifecycle := &electionLifecycleAdapter{manager: capsMgr, logger: n.logger.Named("election.lifecycle")}
 	sink := &electionEventSink{
 		bus:    n.eventBus,
 		nodeID: n.id.String(),
@@ -1186,25 +1506,58 @@ func (n *Node) initializeElectionManager() error {
 	signer := &electionSigner{key: n.privateKey}
 	verifier := &electionVerifier{pb: n.phonebook}
 
-	provider := metrics.NewProvider(n.metricsManager, n.phonebook, n.id.String())
+	providerOpts := []metrics.ProviderOption{}
+	if n.reliabilityTracker != nil {
+		providerOpts = append(providerOpts, metrics.WithExecutionReliability(n.reliabilityTracker))
+	}
+
+	// Reservation-aware gravity (M1): the tracker records replicas this node
+	// wins and debits their requested resources from advertised free headroom
+	// until the container is observed Running (or terminally released). Built
+	// here — capsMgr and the event bus are both live — and read by the gravity
+	// provider so a burst of distinct deploys does not herd onto one node.
+	n.reservationTracker = reservation.NewTracker(
+		n.id.String(), n.eventBus,
+		reservation.WithCapsuleResourceLookup(&reservationCapsuleLookup{manager: capsMgr}),
+		reservation.WithLogger(n.logger.Named("reservation")),
+	)
+	n.reservationTracker.Start(n.ctx)
+	providerOpts = append(providerOpts, metrics.WithReservations(n.reservationTracker))
+
+	provider := metrics.NewProvider(n.metricsManager, n.phonebook, n.id.String(), providerOpts...)
 
 	// Wire the capsule store as the gravity target lookup so
 	// self-anti-affinity (a node never runs two replicas of the same
 	// capsule) works in production, and so capsule-typed placement
 	// rules can be evaluated against live state.
 	lookup := &electionCapsuleLookup{manager: capsMgr, localNodeID: n.id.String()}
-	calc := gravity.NewCalculator(gravity.WithCapsuleTargetLookup(lookup))
+	calcOpts := []gravity.CalculatorOption{gravity.WithCapsuleTargetLookup(lookup)}
+
+	// Wire the local snapshot store as the gravity snapshot-locality lookup
+	// (O10). Without this the snapshot_locality factor is inert and snapshot
+	// presence never influences placement. Only wired when a snapshot store
+	// exists (nil on runtime-less / snapshot-disabled nodes), so those
+	// calculators correctly skip the factor instead of scoring it at zero.
+	if n.snapshotStore != nil {
+		calcOpts = append(calcOpts, gravity.WithSnapshotLookup(
+			&electionSnapshotLookup{store: n.snapshotStore},
+		))
+	}
+	calc := gravity.NewCalculator(calcOpts...)
 
 	// Every cluster uses the delay strategy: each node scores only itself
 	// and publishes a Claim. There is no per-cluster strategy override;
 	// the strategy is the election protocol.
 	delayStrat := delay.New(delay.WithLogger(n.logger.Named("election.delay")))
 
+	groupSink := NewGroupClaimSinkAdapter(n.eventBus, n.logger.Named("election.group.sink"))
+
 	mgr := election.NewManager(delayStrat,
 		election.WithLogger(n.logger.Named("election")),
 		election.WithCapsuleStore(store),
 		election.WithLifecycleController(lifecycle),
 		election.WithEventSink(sink),
+		election.WithGroupClaimSink(groupSink),
 		election.WithNodeID(n.id.String()),
 		election.WithCalculator(calc),
 		election.WithStateProvider(provider),
@@ -1218,6 +1571,7 @@ func (n *Node) initializeElectionManager() error {
 	n.electionManager = mgr
 	n.electionHandler = NewElectionHandler(mgr, n.eventBus,
 		WithElectionHandlerLogger(n.logger.Named("election.handler")),
+		WithElectionHandlerCapsuleManager(capsMgr),
 	)
 	n.electionHandler.Start(n.ctx)
 
@@ -1257,6 +1611,14 @@ func (n *Node) initializeSnapshotStore() error {
 	snapshot.NewTransferServer(n.host, store,
 		snapshot.WithTransferServerLogger(n.logger.Named("snapshot.transfer")))
 
+	// Periodic GC: reclaims TTL-expired snapshots and trims each capsule to
+	// the per-capsule cap, deleting the on-disk archives. Without this the
+	// store's eviction primitives never run and snapshots grow unbounded.
+	// In-use and pinned-standby copies are protected by the eviction queries.
+	n.snapshotGC = snapshot.NewCollector(store,
+		snapshot.WithGCLogger(n.logger.Named("snapshot.gc")))
+	n.snapshotGC.Start(n.ctx)
+
 	n.logger.Debug("snapshot store initialized",
 		zap.String("dir", snapDir),
 		zap.String("db", dbPath))
@@ -1272,7 +1634,18 @@ func (n *Node) initializeSnapshotStore() error {
 func (n *Node) initializeRuntimeHandler() {
 	capsMgr := n.capsuleHandler.Manager()
 
-	capsuleStore := &runtimeCapsuleStoreAdapter{manager: capsMgr, sek: n.secretsKey}
+	// injectDNS turns on per-group DNS flag injection only when the
+	// network handler actually came up. Standalone nodes (no factory
+	// wired, network.enabled=false, or build failed) skip the injection
+	// so containers keep Podman's default networking — otherwise they
+	// would point at a DNS listener that does not exist.
+	injectDNS := n.networkHandler != nil && n.networkHandler.Enabled()
+
+	capsuleStore := &runtimeCapsuleStoreAdapter{
+		manager:   capsMgr,
+		sek:       n.secretsKey,
+		injectDNS: injectDNS,
+	}
 	lifecycle := &runtimeLifecycleAdapter{
 		manager:  capsMgr,
 		eventBus: n.eventBus,
@@ -1283,6 +1656,8 @@ func (n *Node) initializeRuntimeHandler() {
 		falakrt.WithHandlerLogger(n.logger.Named("runtime")),
 		falakrt.WithCapsuleStore(capsuleStore),
 		falakrt.WithLifecycleNotifier(lifecycle),
+		falakrt.WithGroupView(&runtimeGroupViewAdapter{manager: capsMgr}),
+		falakrt.WithGroupEventEmitter(NewRuntimeGroupEventEmitter(n.eventBus, n.id.String(), "")),
 	}
 
 	// Wire snapshot adapters if we have a snapshot store. The store is
@@ -1319,13 +1694,181 @@ func (n *Node) initializeRuntimeHandler() {
 	h.Start(n.ctx)
 	n.runtimeHandler = h
 
+	// Allow the capsule handler to cancel parked-starts in the runtime
+	// during same-node group rollback. Wired post-construction because
+	// the runtime handler is built after the capsule handler.
+	if n.capsuleHandler != nil {
+		n.capsuleHandler.SetRuntimeRollback(h)
+	}
+
 	// Bridge ElectionWon events from the event bus to the runtime handler.
 	bridge := NewRuntimeBridge(h, n.eventBus,
 		WithRuntimeBridgeLogger(n.logger.Named("runtime.bridge")),
+		WithRuntimeBridgeCapsuleManager(capsMgr),
 	)
 	bridge.Start(n.ctx)
 
 	n.logger.Debug("runtime handler initialized")
+}
+
+// initializeNetworkHandler wires the per-cluster network subsystem
+// (bridge, overlay, DNS, endpoint gossip) onto the running node. The
+// handler is best-effort: when no factory is wired OR Enabled is false
+// the call is a structured-log no-op, leaving the rest of the node
+// running normally. The factory is invoked once per Node lifetime and
+// the resulting manager is torn down in cleanup before the capsule
+// handler so bridge teardowns observe live subscriptions.
+func (n *Node) initializeNetworkHandler() {
+	cfg := n.networkConfig
+	if !n.networkConfigured {
+		cfg = NetworkConfig{Enabled: false}
+	}
+	if cfg.LocalNodeID == "" {
+		cfg.LocalNodeID = n.id.String()
+	}
+	if cfg.BridgeSubnetPool == "" {
+		cfg.BridgeSubnetPool = DefaultBridgeSubnetPool
+	}
+	if cfg.DependencyTimeout <= 0 {
+		cfg.DependencyTimeout = DefaultGroupDependencyTimeout
+	}
+	if cfg.RetryCap <= 0 {
+		cfg.RetryCap = DefaultNetworkRetryCap
+	}
+
+	h := NewNetworkHandler(
+		WithNetworkEnabled(cfg.Enabled),
+		WithNetworkClusterPath(cfg.ClusterPath),
+		WithNetworkLocalNodeID(cfg.LocalNodeID),
+		WithNetworkLocalIP(cfg.LocalIP),
+		WithNetworkClusterRootKey(cfg.ClusterRootKey),
+		WithNetworkStatePath(cfg.StatePath),
+		WithNetworkBridgePool(cfg.BridgeSubnetPool),
+		WithNetworkDependencyTimeout(cfg.DependencyTimeout),
+		WithNetworkRetryCap(cfg.RetryCap),
+		WithNetworkHandlerEventBus(n.eventBus),
+		WithNetworkHandlerLogger(n.logger.Named("network")),
+		WithNetworkManagerFactory(n.networkManagerFactory),
+	)
+	if err := h.Start(n.ctx); err != nil {
+		n.logger.Warn("network handler start failed; node continues without network subsystem",
+			zap.String("cluster", cfg.ClusterPath), zap.Error(err))
+		return
+	}
+	n.networkHandler = h
+	n.logger.Debug("network handler initialized",
+		zap.String("cluster", cfg.ClusterPath),
+		zap.Bool("enabled", h.Enabled()))
+}
+
+// initializeServiceHandler wires the Service (traffic-management)
+// subsystem onto the running node.
+//
+// Wiring order (matches Stop unwinding):
+//
+//  1. Construct the ServiceHandler with the capsule manager (lookup
+//     adapter for backend resolution).
+//  2. Build the proxy.ProxyManager when the network handler has
+//     surfaced a bridge provider — selector/resolver/source-resolver
+//     are derived from it; the handler itself becomes the proxy's
+//     StrategyGetter.
+//  3. Register the proxy as a bridge listener so per-group bridge
+//     add / remove events drive listener bind / unbind.
+//  4. Hand the proxy + the (still-nil-for-now) publisher/subscriber to
+//     the handler; gossip wiring is completed per-cluster in
+//     joinServiceCluster after the node has joined a cluster.
+//
+// Default disabled: when the operator did not call WithServiceConfig
+// the handler is built with Enabled false and Start short-circuits to
+// a log line. Failures at any step downgrade the subsystem rather
+// than blocking node startup.
+func (n *Node) initializeServiceHandler() {
+	cfg := n.serviceConfig
+	if !n.serviceConfigured {
+		cfg = ServiceConfig{Enabled: false}
+	}
+
+	if n.capsuleHandler == nil {
+		n.logger.Debug("service handler skipped: capsule handler not initialised")
+		return
+	}
+
+	opts := []ServiceHandlerOption{
+		WithServiceHandlerEnabled(cfg.Enabled),
+		WithServiceHandlerLogger(n.logger.Named("service")),
+		WithServiceHandlerCapsuleManager(n.capsuleHandler.Manager()),
+	}
+
+	h := NewServiceHandler(opts...)
+	if cfg.Enabled {
+		if proxyMgr := n.buildServiceProxy(h); proxyMgr != nil {
+			// Install via option-pattern so the handler keeps its
+			// existing single-source-of-truth for state.
+			WithServiceHandlerProxyManager(proxyMgr)(h)
+		}
+	}
+	if err := h.Start(n.ctx); err != nil {
+		n.logger.Warn("service handler start failed; node continues without service subsystem",
+			zap.Error(err))
+		return
+	}
+	n.serviceHandler = h
+	// Cross-wire the capsule handler so capsule receipts / deletes fan
+	// out to identity binding without going through the node bus
+	// (which would be observable but adds a hop).
+	if n.capsuleHandler != nil {
+		n.capsuleHandler.SetServiceHandler(h)
+	}
+	n.logger.Debug("service handler initialized", zap.Bool("enabled", cfg.Enabled))
+}
+
+// buildServiceProxy assembles the proxy.ProxyManager for the service
+// handler when the network handler has surfaced a bridge provider.
+// Returns nil when the dependencies are not in place — the handler
+// still owns its strategy registry and event flow; only the routing
+// layer is degraded.
+func (n *Node) buildServiceProxy(h *ServiceHandler) *proxy.ProxyManager {
+	if n.networkHandler == nil {
+		n.logger.Debug("service proxy skipped: network handler not wired")
+		return nil
+	}
+	bp := n.networkHandler.NetworkBridgeProvider()
+	if bp == nil {
+		n.logger.Debug("service proxy skipped: network manager exposes no bridge provider")
+		return nil
+	}
+	registry := bp.EndpointRegistry()
+	if registry == nil {
+		n.logger.Debug("service proxy skipped: network manager has no endpoint registry")
+		return nil
+	}
+	stats := proxy.NewStatsRegistry()
+	selectorFor := func(_ string) *proxy.Selector {
+		return proxy.NewSelector(proxy.WithRegistry(registry))
+	}
+	resolverFor := func(serviceID string) proxy.ServiceResolver {
+		return &serviceResolverAdapter{handler: h, registry: registry, serviceID: serviceID}
+	}
+	pm := proxy.NewProxyManager(
+		proxy.WithManagerLogger(n.logger.Named("service.proxy")),
+		proxy.WithManagerStats(stats),
+		proxy.WithManagerSelectorBuilder(selectorFor),
+		proxy.WithManagerResolverBuilder(resolverFor),
+		proxy.WithManagerRegistry(registry),
+		proxy.WithManagerStrategies(h),
+		proxy.WithManagerSourceResolver(bridgeSourceResolver{bp: bp}),
+		proxy.WithManagerBridgeGateways(bp.BridgeGateways),
+	)
+	bp.RegisterBridgeListener(&proxyBridgeListener{proxy: pm, logger: n.logger.Named("service.proxy.bridge")})
+	return pm
+}
+
+// ServiceHandler returns the wired ServiceHandler. May be nil when
+// disabled or when initialization failed.
+func (n *Node) ServiceHandler() *ServiceHandler {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.serviceHandler
 }
 
 // initializeCapsuleHandler creates the capsule manager (with persistent SQLite store)
@@ -1351,14 +1894,18 @@ func (n *Node) initializeCapsuleHandler() error {
 		capsule.WithManagerLogger(n.logger.Named("capsule.manager")),
 	)
 
-	n.capsuleHandler = NewCapsuleHandler(manager,
+	handlerOpts := []CapsuleHandlerOption{
 		WithCapsuleHandlerLogger(n.logger.Named("capsule.handler")),
 		WithCapsuleHandlerEventBus(n.eventBus),
 		WithCapsuleHandlerNodeID(n.id.String()),
 		WithCapsuleHandlerPubSub(n.pubsub),
 		WithCapsuleHandlerPrivateKey(n.privateKey),
 		WithCapsuleHandlerPhonebook(n.phonebook),
-	)
+	}
+	if n.placementRetryCap > 0 {
+		handlerOpts = append(handlerOpts, WithCapsuleHandlerPlacementRetryCap(n.placementRetryCap))
+	}
+	n.capsuleHandler = NewCapsuleHandler(manager, handlerOpts...)
 	n.capsuleHandler.Start(n.ctx)
 
 	n.logger.Debug("capsule handler initialized", zap.String("store", dbPath))
@@ -1423,4 +1970,3 @@ func (n *Node) defaultDataDir() string {
 
 	return filepath.Join(baseDir, nodeName)
 }
-
