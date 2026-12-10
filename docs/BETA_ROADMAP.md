@@ -95,6 +95,18 @@ the source of truth (`ReplicaState`); make it authoritative and fair._
   Plan: `ghost-node-tombstone.md`. ⬜ Remaining: the restart-with-new-key case (old identity
   is now SWIM-killed and tombstone-suppressed, so it no longer resurrects; faster eviction /
   identity persistence still a nice-to-have).
+- ⬜ **SWIM failure-detection latency under libp2p dial backoff** (observed, not yet fixed).
+  An ungraceful peer kill is detected via probe-failure score escalation, but libp2p suppresses
+  repeat dials to a down peer ("dial backoff"), so failed probes accumulate slowly: in a 3-node
+  cluster under heavy parallel test load, a killed peer reached `suspected` only ~+45s and
+  `quarantined` ~+55s, so phonebook removal landed past the old 60s `TestThreeNodeCluster_DropOne`
+  deadline (now aligned to 90s to match the 5/10-node drop tests, commit `994b93d`). Not a
+  correctness bug — the node IS detected and removed — but detection is slower than desirable and
+  load-sensitive. Options to investigate: probe through a fresh dial / reset backoff on the SWIM
+  probe path, count a dial-backoff error as a probe failure immediately (don't wait for a dial
+  attempt that backoff skips), or an indirect-probe (SWIM ping-req) fan-out so one peer's backoff
+  doesn't stall escalation. Graceful drain is unaffected (sub-second via `NodeDeparting`); this is
+  the ungraceful-crash path only.
 
 ## M2 — Security baseline  ← **beta blocker**  (🔄 built; live smoke test pending)
 _Goal: a stranger exposing `:9090` is not instantly owned. Architecture: TLS on the API by
